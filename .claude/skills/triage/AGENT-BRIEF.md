@@ -36,6 +36,10 @@ The agent needs to know when it's done. Every agent brief must have concrete, te
 
 State what is out of scope. This prevents the agent from gold-plating or making assumptions about adjacent features.
 
+### Scratch projects
+
+When a brief has the agent build a scratch project with folders it cannot read, give the removal with the literal path: `chmod -R u+rwx /path/to/scratch && rm -rf /path/to/scratch`. Claude Code's safety check refuses `rm -rf` on a variable.
+
 ## Template
 
 ```markdown

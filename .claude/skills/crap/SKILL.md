@@ -70,11 +70,12 @@ Rust has no CRAP score: use `/cc-rust`.
 
 4. With `--no-coverage`, every function at CC 3 or above scores FAIL. That mode is a risk ranking, not a gate: report the top rows and say no coverage was available, never "the gate failed".
    An `UNMEASURED` row is a function the report holds no figure for: it has no CRAP score (`—`), it fails the gate, and the summary names its file. It is a gap in measuring, not untested code: report it as such, then measure the file (same checkout, coverage run in the environment the tests use) or take it out of the scan. `--baseline --update` never records it and keeps any entry it already has, so it still exits 1 until the gap is fixed.
+   A TypeScript, JavaScript or Swift file holding a comment that contains `GENERATED CODE` is `UNMEASURED` too, because lizard stops reading it there; the [complexity ceiling](references/complexity-ceiling.md) says what is scored and how to clear it.
    When `crap` prints `no scored function got a figure from the coverage report`, every function in this run is unmeasured, whatever the language: do not report it as a gate result. Measure coverage again in this checkout, check that the report holds figures for the files you scan, and rerun.
    With coverage, report all FAIL rows in full; summarise WARN rows (CRAP 5–8).
    `crap` looks only at the [files in scope](references/files-in-scope.md), the files git would commit less the choice file's exclusions, and follows symlinked folders by the [symlink rule](references/symlinked-folders.md). If source you expected is missing, check `.gitignore` and `exclude` in `quality-gates.json`. A last `Skipped N folder(s):` line (the `skipped` list in `--json`) names folders marked `(already scanned)`: each was scanned once and is not lost source.
 5. For each FAIL, recommend the cheaper fix first:
-   - CC is the driver (high CC, low coverage): reduce CC — extract sub-functions
+   - CC is the driver (high CC, low coverage): reduce CC by the [fix order](../standards/principles/fix-order.md)
    - Coverage is the driver (low coverage, moderate CC): add tests
 
 ## TypeScript coverage matching
@@ -101,9 +102,11 @@ The baseline needs coverage data; `crap` refuses `--baseline` with `--no-coverag
 ## Dependencies
 
 ```bash
-pip3 install coverage               # Python coverage; radon and lizard ship with quality-gates
+uv pip install coverage==7.10.7
 xcode-select --install               # xcrun xccov (Swift --xcresult coverage only; SwiftPM's --llvm-cov-json needs nothing extra)
 ```
+
+The first line installs Python coverage into the project's environment (`.venv/bin/pip install coverage==7.10.7` without uv); radon and lizard ship with quality-gates. The `coverage` command that `/setup-standards`' install line puts on the PATH runs in its own environment, so it cannot import the project under test. The version is the one the quality-gates `coverage` extra pins.
 
 ## Installing the commands
 

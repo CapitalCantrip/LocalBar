@@ -46,6 +46,7 @@ Present the proposed breakdown as a numbered list. For each ticket, show:
 - **Title**: short descriptive name
 - **Blocked by**: which other tickets (if any) must complete first
 - **What it delivers**: the end-to-end behaviour this ticket makes work
+- **Rules to watch**: the `CODING_STANDARDS.md` rule numbers that apply to what the ticket touches (for example "rules 2, 3 and 13"); none when the project has no `CODING_STANDARDS.md`
 
 Ask the user:
 
@@ -74,6 +75,8 @@ Do NOT close or modify any parent issue.
 
 **Blocked by:** the numbers/titles of the tickets that gate this one, or "None (can start immediately)".
 
+**Rules to watch:** the `CODING_STANDARDS.md` rule numbers that apply, or "None".
+
 **Status:** ready-for-agent
 
 - [ ] Acceptance criterion 1
@@ -95,6 +98,10 @@ The end-to-end behaviour this ticket makes work, from the user's perspective, no
 
 - [ ] Criterion 1
 - [ ] Criterion 2
+
+## Rules to watch
+
+The `CODING_STANDARDS.md` rule numbers that apply, or "None".
 
 ## Blocked by
 

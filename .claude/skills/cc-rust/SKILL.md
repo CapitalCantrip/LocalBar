@@ -27,7 +27,7 @@ using `cargo clippy`, and optionally scaffolds the project-level gate.
 3. Report every `cognitive_complexity` and `too_many_lines` violation: file, function
    name, score. All violations shown — none suppressed.
 4. For each violation propose a concrete refactor:
-   - Extract private helper functions for the nested logic block
+   - Follow the [fix order](../standards/principles/fix-order.md)
    - Flatten control flow with early `return` or `?` operator
    - Replace nested `if let` chains with a flat `match` or `Option`/`Result` combinator
 
@@ -55,14 +55,19 @@ using `cargo clippy`, and optionally scaffolds the project-level gate.
 
 The deny attributes from `setup` make both FAILs break the build.
 
+## Recording existing debt
+
+A function already over the limit gets `#[allow(clippy::cognitive_complexity)]` or `#[allow(clippy::too_many_lines)]` above it. With `no-comments-rust` chosen, `comment-debt` counts that attribute as a silencer, held in `silencer-baseline.json`; without it the attribute goes uncounted. `/setup-standards` step 3 gives the commands that record the attributes (`comment-debt --update` once, or `--rerecord` where the default branch already has a silencer baseline). An allow or `#[expect(…)]` added once the file is recorded fails the gate: fix the function.
+
+Done when `comment-debt` passes with the attributes in place (with `no-comments-rust` chosen) and `cargo clippy --all-targets` reports no error.
+
 ## Architectural constraints — apply when writing new Rust in this session
 
 - Maximum cognitive complexity: 10
 - Maximum function length: 25 executable lines
 - Nesting: ≤ 2 levels of `if` / `if let` / `loop`
 - Flatten control flow: early `return`/`?` and flat `match` over nested branches
-- Deconstruct before implementing: break multi-step transforms into private
-  single-responsibility helpers before writing the main function body
+- Write the function, then apply the [fix order](../standards/principles/fix-order.md) if it fails the gate
 
 ## Dependencies
 

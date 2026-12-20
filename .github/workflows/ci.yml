@@ -3,6 +3,7 @@ name: CI
 on:
   push:
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
 
 jobs:
   test:
@@ -70,7 +71,7 @@ jobs:
 
       - name: Install quality-gates
         if: runner.os == 'Linux'
-        run: uv tool install "quality-gates @ git+https://github.com/CapitalCantrip/quality-gates@v0.13.0"
+        run: uv tool install "quality-gates @ git+https://github.com/CapitalCantrip/quality-gates@v0.18.0"
 
       - name: Skills, stage guard and asking rule match the pinned quality-gates
         if: runner.os == 'Linux'
@@ -78,8 +79,7 @@ jobs:
 
       - name: Frontend complexity gate
         if: runner.os == 'Linux'
-        working-directory: localbar-tauri/ui
-        run: cc-check --lang typescript src --baseline cc-baseline.json
+        run: cc-check --lang typescript localbar-tauri/ui/src --baseline cc-baseline.json
 
       - name: cargo clippy (workspace)
         run: cargo clippy --all-targets --workspace -- -D warnings
@@ -103,3 +103,13 @@ jobs:
         run: |
           timeout 5 ./target/${{ matrix.target }}/debug/localbar-tauri --help || true
           echo "binary ran without crash"
+
+      - name: qg tolerated
+        if: runner.os == 'Linux' && github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE: ${{ github.base_ref }}
+          QG_PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          git fetch --no-tags --depth=1 origin "+refs/heads/${BASE}:refs/remotes/origin/${BASE}"
+          qg tolerated --against "origin/${BASE}"

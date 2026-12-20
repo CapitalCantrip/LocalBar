@@ -57,6 +57,10 @@ Each smell reads *what it is* → *how to fix*; match it against the diff:
 
 ### 4. Spawn both sub-agents in parallel
 
+Without a tool to spawn sub-agents, run the Standards review, then the Spec review, each to its own finished findings before the next starts.
+
+Spawn each as the `reviewer` agent type when the project has one, since a review needs no edit tools. Run the Standards review on Sonnet. Run the Spec review on Sonnet too, unless the spec changes an interface or the wiring between modules; then leave it on the reviewer's own model.
+
 **Standards sub-agent prompt** should include:
 
 - The full diff command and commit list.

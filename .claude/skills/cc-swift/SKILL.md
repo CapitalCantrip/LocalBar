@@ -31,7 +31,7 @@ Swift source files and reports functions above the complexity threshold.
    With tests, swap `--no-coverage` for coverage so the CRAP column is a gate: `--xcresult <path>` for an Xcode project's `.xcresult` bundle, or, in a SwiftPM package, run `swift test --enable-code-coverage` and pass `--llvm-cov-json "$(swift test --show-codecov-path)"`; for either, measure coverage in the checkout where `crap` runs, since a report file counts only at the exact path `crap` scans
 4. Report SwiftLint warnings (CC > 6) and errors (CC > 8). With `--no-coverage`, lizard's CRAP column is a worst-case ranking, not a gate: every function at CC 3 or above "fails" it
    Which Swift initialisers and accessors become Functions, including `init?` and `private(set)`: [how lizard reads Swift](references/swift-reading.md).
-5. For each violation propose: extract helper functions, break up long `switch` bodies, split large `body` computed properties into `@ViewBuilder` helpers
+5. For each violation propose a refactor by the [fix order](../standards/principles/fix-order.md); break up long `switch` bodies; give a large `body` computed property a `@ViewBuilder` for each real view
 
 ## Thresholds
 
@@ -53,12 +53,22 @@ cyclomatic_complexity:
 `ignores_case_statements: true` stops an exhaustive `switch` over an enum from
 counting one per case (the [complexity ceiling](references/complexity-ceiling.md)). If a project's file disagrees, report it.
 
+## Recording existing debt
+
+A function already over the limit gets `// swiftlint:disable:next cyclomatic_complexity` above it. With `no-comments-swift` chosen, `comment-debt` counts that line as a silencer, held in `silencer-baseline.json`; without it the line goes uncounted. `/setup-standards` step 3 gives the commands that record the lines. A disable added once the file is recorded fails the gate: fix the function.
+
+lizard, which `crap --lang swift` runs, drops the next function that ends after a `// #lizard forgive` comment, so `crap` never scores it. Add none: with `no-comments-swift` chosen `comment-debt` counts it as a silencer too, in the same baseline, and a new one fails the gate.
+
+A comment containing `GENERATED CODE` makes lizard stop reading the file there, so `crap --lang swift` names the file `UNMEASURED` and fails; the [complexity ceiling](references/complexity-ceiling.md) says what is scored and how to clear it.
+
+Done when `comment-debt` passes with the disable lines in place (with `no-comments-swift` chosen) and `swiftlint lint` reports no error.
+
 ## Architectural constraints — apply when writing new Swift in this session
 
 - Maximum CC: 8 (agent ceiling: the [complexity ceiling](references/complexity-ceiling.md))
-- Deconstruct before implementing: break multi-step logic into private helpers before writing the main function body
+- Write the function, then apply the [fix order](../standards/principles/fix-order.md) if it fails the gate
 - Flatten control flow: guard/early return over nested `if` branches
-- SwiftUI views: split large `body` computed properties into focused `@ViewBuilder` helpers; break long `switch` arms into named view functions
+- SwiftUI views: a large `body` computed property gets a `@ViewBuilder` for each real view, by the [fix order](../standards/principles/fix-order.md)
 
 ## Review rule
 
