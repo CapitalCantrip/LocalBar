@@ -6,6 +6,8 @@ disable-model-invocation: true
 
 Implement the work described by the user in the spec or tickets.
 
+Before the first test, check the issue or issues you are given against the *Boundary check: spec agreed* in the `standards` skill's `workflow.md`, yourself.
+
 Use /tdd where possible, at pre-agreed seams.
 
 Run typechecking regularly, single test files regularly, and the full test suite once at the end.
