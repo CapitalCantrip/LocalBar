@@ -14,7 +14,10 @@
       "design-helpers",
       "session-helpers"
     ],
-    "declined": []
+    "declined": [
+      "no-comments-rust",
+      "no-comments-typescript"
+    ]
   },
   "commit_time_limit_seconds": 2,
   "settings": {
