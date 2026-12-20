@@ -1,6 +1,6 @@
 # ADR D3 — Server process lifetime: children die with LocalBar
 
-**Status:** Accepted  
+**Status:** Superseded by [D20](D20-detached-servers-and-the-module-map.md)  
 **Date:** 2026-07-12  
 **Deciders:** Jay
 

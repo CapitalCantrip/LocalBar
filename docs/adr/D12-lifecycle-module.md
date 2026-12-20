@@ -1,6 +1,6 @@
 # ADR D12 — Lifecycle logic lives in `localbar-core`, not the Tauri layer
 
-**Status:** Accepted  
+**Status:** Accepted; the sequencing and process I/O it leaves in the Tauri layer are superseded by [D20](D20-detached-servers-and-the-module-map.md)  
 **Date:** 2026-09-22  
 **Deciders:** Jay
 
