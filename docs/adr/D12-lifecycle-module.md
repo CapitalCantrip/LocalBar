@@ -1,6 +1,6 @@
 # ADR D12 — Lifecycle logic lives in `localbar-core`, not the Tauri layer
 
-**Status:** Accepted; the sequencing and process I/O it leaves in the Tauri layer are superseded by [D20](D20-detached-servers-and-the-module-map.md)  
+**Status:** Accepted; the sequencing and process I/O it leaves in the Tauri layer, and its allowance of blocking network probes inside `lifecycle.rs`, are superseded by [D20](D20-detached-servers-and-the-module-map.md)  
 **Date:** 2026-09-22  
 **Deciders:** Jay
 
@@ -124,7 +124,7 @@ a bare `u32` carries no process-I/O capability by itself (you cannot `wait()` or
 Killing by PID (`kill_by_pid`, SIGTERM → poll → SIGKILL) stays entirely in the Tauri layer
 (`do_stop` / `stop_adopted_by_pid`), gated `#[cfg(unix)]` with `// SAFETY:` comments on each
 `libc::kill` call, mirroring `graceful_kill`. It is only ever used for non-`External` instances;
-`External` instances are never killed by LocalBar (see D14 item 4).
+`External` instances are never killed by LocalBar (see D6's #75 addendum).
 
 ### Addendum (2026-09-27, revised for #60): drivers recognise their own processes
 
