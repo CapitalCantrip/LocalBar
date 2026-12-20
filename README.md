@@ -168,7 +168,7 @@ localbar/
 |---|---|
 | D1 | Ollama per-request-overridable params shown with advisory badge |
 | D2 | Param memory keyed per server type (mlx-lm and Ollama get separate entries for the same weights) |
-| D3 | Managed servers die with LocalBar; launchd keeps LocalBar alive for persistence (superseded by D20) |
+| D3 | Managed servers die with LocalBar; launchd keeps LocalBar alive for persistence (superseded by D20, except the quit and restore addenda) |
 | D4 | No auto-rollback on failed model switch — land in error, offer one-click manual rollback |
 | D5 | 120 s startup timeout default |
 | D6 | External server adoption: health-check-first, lsof for PID, escalating signals on stop |
@@ -177,7 +177,7 @@ localbar/
 | D9 | Dynamic activation policy — Cmd+Tab present while Settings is open, absent otherwise |
 | D10 | Model scan path persisted; HF cache default |
 | D11 | Model scan path persistence carried over to the Tauri app |
-| D12 | Lifecycle logic lives in `localbar-core`, not the Tauri layer |
+| D12 | Lifecycle logic lives in `localbar-core`, not the Tauri layer (sequencing part superseded by D20) |
 | D13 | No code comments; rationale lives in ADRs, issues and test names |
 | D14 | macOS shell workarounds |
 | D15 | TypeScript types generated from Rust with ts-rs |

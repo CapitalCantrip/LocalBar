@@ -3,8 +3,9 @@
 **Status:** Accepted
 **Date:** 2026-12-21
 **Deciders:** Jay
+**Supersedes:** D3 (except its quit and restore addenda, which hold until T6) and the parts of D12 that leave sequencing and process I/O in the Tauri layer.
 
-Supersedes D3. Supersedes the parts of D12 that leave sequencing and process I/O in the Tauri layer.
+The step labels (S1a, T2, T5, T6 and so on) are the ones in the plan of attack, #115.
 
 ---
 
@@ -12,7 +13,7 @@ Supersedes D3. Supersedes the parts of D12 that leave sequencing and process I/O
 
 LocalBar is becoming a local inference supervisor that people and agents can both drive, and the menu bar is one of its faces (#115). A command line (`localbar start`, `stop`, `status`, `logs`) has to start a server that is still there when the command exits, and the app has to see a server the command started.
 
-D3 made servers children of the LocalBar process, held as `Child` handles in the Tauri layer's `AppState`. That cannot serve a command line: its process exits straight after `start`. It also keeps two stop paths, one for a `Child` and one for an adopted PID, which #106 asks to collapse.
+D3 made servers children of the LocalBar process, held as `Child` handles in the Tauri layer's `AppState` (its #61 addendum and D12 spell that out). That cannot serve a command line: its process exits straight after `start`. It also keeps three stop paths (`do_stop`, `stop_without_kill`, `stop_adopted_by_pid`) and two kill implementations, which #106 asks to collapse.
 
 Adoption (D6, and D12's recognition revision) already solves half the problem. LocalBar can find a listener on a port, ask the driver whether that process is its own, and manage it without having spawned it.
 
@@ -20,30 +21,45 @@ Adoption (D6, and D12's recognition revision) already solves half the problem. L
 
 ### Servers always run detached
 
-LocalBar starts every server in its own process group, with stdin closed and output going to the instance's log file, and keeps no handle to it. The server outlives the process that started it, whether that is the app, the command line or a crash.
+LocalBar starts every server in its own session, with stdin closed and output going to the instance's log file, never to a pipe (D14 item 5's reason, a broken pipe, still holds). The server outlives the process that started it, whether that is the app or the command line, and survives that process crashing.
 
-### LocalBar re-finds servers; it does not remember them
+### LocalBar re-finds servers
 
-A running server is found from its port: the listener on the instance's port, accepted only if `ServerDriver::recognises_process` says the command line is that server type's own. No PID file is written. A stale PID cannot mislead, because nothing stores one.
+A running server is found from its port: the listener on the instance's port, accepted only if `ServerDriver::recognises_process` says the command line is that server type's own. No PID is persisted, so there is no stored PID to go stale. Recognition checks the server type, not which instance a server belongs to, so it is re-checked every time it is used.
+
+Two things the port cannot show are covered by the manager's own record, kept in memory only and gone when that process exits:
+
+- **A server that is still loading.** Before it binds its port, nothing listens, yet the process is alive. The record of what this process spawned (its PID, which is also its session id) serves the start poll, and Stop and quit while Starting. After a restart the record is gone and a server still loading is not seen until it listens.
+- **A server's children.** The record lets Stop signal the whole session for a server this process spawned, which cleans up helpers such as `ollama runner`. For a server found only by its port, Stop signals that one process.
+
+The host reaps the children it spawned, so an exited server is not left as a zombie that still answers `kill(pid, 0)`.
 
 ### One stop path
 
-Stopping finds the process the same way, then runs one graceful stop: SIGTERM, a grace period, SIGKILL. It makes no difference whether this LocalBar process started the server. External instances are still never signalled (D14 item 4).
+Stopping finds the process, from the record if there is one and otherwise from the port, then runs one graceful stop: SIGTERM, a grace period, SIGKILL. It makes no difference whether this LocalBar process started the server. External instances are never signalled (D6's #75 addendum, and `recognises_process` is false for them).
 
-### Pure decisions stay in core, and sequencing moves there
+### An instance's address is its identity
 
-The decision functions of D12 (`lifecycle`, `quit`, `effective_params`) stay in `localbar-core` as pure functions. What D12 left in `localbar-tauri/src/lib.rs`, the ordering of locks, spawns, polls and events, moves into an `InstanceManager` in core (#106). The Tauri layer forwards commands to it and relays its events.
+Because the port is how a server is found:
+
+- Host and port cannot change while an instance is Starting, Running or Stopping. The manager rejects the edit.
+- Removing an instance runs the one stop path before the configuration is deleted.
+- Host and port are unique across the instances LocalBar manages. Starting an instance whose address another instance holds is a port conflict.
+
+### Decisions stay in core, and sequencing moves there
+
+The decision functions (`lifecycle`, `quit`, `effective_params`) stay in `localbar-core`. What D12 left in `localbar-tauri/src/lib.rs`, the ordering of locks, spawns, polls and events, moves into an `InstanceManager` in core (#106). The probes the decisions need (`health_check`, `port_is_open`) are run by the manager outside the registry lock and passed in as data. The Tauri layer forwards commands to the manager and relays its events.
 
 ## The module map
 
 ```text
 localbar-core/src/
-├── host/              ProcessHost port: spawn_detached, alive, listener_on, args, stop
-│                      OS adapter (lsof, ps, kill) and a fake adapter for tests
+├── host/              ProcessHost port: spawn_detached(SpawnSpec), alive, listener_on, args, stop
+│                      OS adapter (lsof, ps, kill, the login-shell PATH of D16) and a fake adapter
 ├── manager/           InstanceManager: owns the registry, the host and the driver factory;
-│                      start, stop, snapshot; emits events; no Tauri, no async runtime
-├── lifecycle.rs       pure phase decisions (D12), called by the manager
-├── quit.rs            pure quit and restore decisions (D3 addenda), called by the manager
+│                      start, stop, snapshot; emits events; no Tauri
+├── lifecycle.rs       phase decisions (D12), called by the manager
+├── quit.rs            quit and restore decisions (D3 addenda), called by the manager
 ├── effective_params.rs  the one precedence rule (D19)
 └── drivers/           one Driver per server type, stateless (GLOSSARY)
 
@@ -53,27 +69,30 @@ localbar-tauri/        commands forward to the manager; relays events; tray and 
 
 | Module | Owns | Must not depend on |
 |---|---|---|
-| `host` | every OS process call: spawn, probe, signal | Instance, Driver, Tauri |
-| `manager` | the order of operations, one lock, the event stream | Tauri, `localbar-cli` |
+| `host` | every OS process call: spawn, probe, signal, reap, and resolving an executable | Instance, Driver, `LaunchPlan`, Tauri |
+| `manager` | the order of operations, the registry lock, the polls, the event stream | Tauri, `localbar-cli` |
 | `localbar-cli`, `localbar-tauri` | their own faces | each other |
+
+`spawn_detached` takes a plain `SpawnSpec` (program, arguments, environment, working directory, log file), which the manager builds from the driver's `LaunchPlan`. `exec_path` (D16) moves from `localbar-tauri` into the host's OS adapter, so the command line resolves executables the same way the app does.
 
 `host` carries none of LocalBar's domain types. That is the line along which it could become a shared crate (#105), but it is built as a module of core first: the crate waits for a second user.
 
-`host`'s tests use the fake adapter, plus a few against the OS adapter (spawn `sleep`, stop it, check it is gone). Every `cfg(unix)` split lives inside the OS adapter.
+`host` is a real seam where D12 rejected a `ProcessSpawner` as a hypothetical one: it has an OS adapter and a fake, and a second caller in the command line. Its tests use the fake, plus a few against the OS adapter (spawn `sleep`, stop it, check it is gone). Every `cfg(unix)` split lives inside the OS adapter. Who runs the start and adopted polls, and on what clock, is settled in S1a.
 
 ## Consequences
 
-- **D3 is superseded.** Quitting LocalBar no longer ends its servers by itself. Whether quit stops them is a policy the manager applies, which T6 settles. Until then the D3 addenda hold: quit stops only servers LocalBar started, never External ones, and `keep_servers_running_on_quit` switches it off.
-- **"LocalBar started it" needs a record.** Without a `Child` handle, an instance is not known to be LocalBar's own after a restart. T5 and T6 decide where that is recorded.
-- **Logs come with detaching.** A detached server has no parent to read its output, so each instance writes its own log file (T2).
-- **The command line and the app share servers, not a process.** Each runs its own manager over the same instances. Both read and write `state.json`; how they avoid overwriting each other is settled in S1a.
-- **A crash no longer takes servers down.** A LocalBar crash mid-generation no longer kills it, and the next launch finds the server and adopts it.
+- **D3 is superseded, except its addenda.** Quitting LocalBar no longer ends its servers by itself. Whether quit stops them is a policy the manager applies, which T6 settles. Until then the D3 addenda hold: quit stops only servers LocalBar started, never External ones, and `keep_servers_running_on_quit` switches it off. The restore addenda (#82, #15) are not about process ownership and stand.
+- **"LocalBar started it" needs a record that survives a restart.** The in-memory record above does not. T5 and T6 decide what, if anything, is persisted. A PID alone is never trusted without recognition.
+- **Logs come with detaching.** A detached server has no parent to read its output, so each instance writes its own log file (T2). D14 item 5 (all three streams to `/dev/null`) is amended by this.
+- **The command line and the app share servers, not a process.** Each runs its own manager over the same instances, so the registry lock covers one process only. Two things are open and settled in S1a: how both avoid overwriting `state.json`, and how a command-line start and an app start of the same instance avoid both spawning, and how a running app notices a server the command line started.
+- **A crash no longer takes servers down.** A LocalBar crash mid-generation no longer kills the server. Until T5's reconcile lands, a server left running after a crash shows as Stopped at the next launch; T5 makes the next launch find and adopt it.
 - **`AppState` stops holding processes** (#106), and `kill_by_pid` and `graceful_kill` become one function.
+- **GLOSSARY** no longer says a full driver "owns the process".
 
 ## Alternatives considered
 
 **Keep children of the app and add a daemon for the command line.** One process would own the servers, and the command line would talk to it. Rejected: it adds a second always-on process and a protocol to a tool for one person, and a crash of the daemon still takes every server with it.
 
-**Detach and write PID files.** Faster than probing a port, but a PID file goes stale after a reboot or a crash and then names an unrelated process. Rejected: recognising the process on the port is already built and cannot go stale.
+**Detach and write PID files.** Faster than probing a port, but a PID file goes stale after a reboot or a crash and then names an unrelated process. Rejected: recognising the process on the port is already built and is checked at every use.
 
 **Let each server type choose whether it detaches.** Rejected: two lifecycles to test and to explain, for no user benefit.

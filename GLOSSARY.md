@@ -16,10 +16,10 @@ _Avoid_: server, node, endpoint
 **Server type**: The inference backend that an instance runs. Each type has a corresponding Driver. Current types: mlx-lm, Ollama, llama.cpp.
 _Avoid_: backend, engine, runtime
 
-**Driver**: The code responsible for a single server type's lifecycle — launching, health-checking, model listing, parameter schema, and teardown. Full drivers own the process; external drivers connect to an already-running process. Drivers are stateless — all mutable state lives in `InstanceRegistry` — and no code outside a driver implementation may downcast `dyn ServerDriver`.
+**Driver**: The code responsible for a single server type's lifecycle — launching, health-checking, model listing, parameter schema, and teardown. Full drivers launch and stop the process; external drivers connect to an already-running process. Drivers are stateless — all mutable state lives in `InstanceRegistry` — and no code outside a driver implementation may downcast `dyn ServerDriver`.
 _Avoid_: adapter, plugin, integration
 
-**Full driver**: A Driver that spawns and owns the server process. Responsible for the full lifecycle from launch to shutdown.
+**Full driver**: A Driver that launches the server process and stops it. Responsible for the full lifecycle from launch to shutdown. The server runs on its own, apart from LocalBar, and LocalBar finds it again by its port.
 
 **External driver**: A Driver that connects to a server process started outside LocalBar. The server exposes an OpenAI-compatible API; LocalBar provides configuration UI and status tracking but does not own the process.
 _Avoid_: generic driver, pass-through driver

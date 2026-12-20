@@ -1,6 +1,6 @@
 # ADR D3 — Server process lifetime: children die with LocalBar
 
-**Status:** Superseded by [D20](D20-detached-servers-and-the-module-map.md)  
+**Status:** Superseded by [D20](D20-detached-servers-and-the-module-map.md), except the quit and restore addenda, which hold until T6  
 **Date:** 2026-07-12  
 **Deciders:** Jay
 
