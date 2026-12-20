@@ -79,8 +79,7 @@ jobs:
 
       - name: Frontend complexity gate
         if: runner.os == 'Linux'
-        working-directory: localbar-tauri/ui
-        run: cc-check --lang typescript src --baseline cc-baseline.json
+        run: cc-check --lang typescript localbar-tauri/ui/src --baseline cc-baseline.json
 
       - name: cargo clippy (workspace)
         run: cargo clippy --all-targets --workspace -- -D warnings
