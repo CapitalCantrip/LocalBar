@@ -20,7 +20,7 @@ You are the implementer. An orchestrator hands you one ticket; you build it, com
 
 ## Steps
 
-1. Read the spec: `gh issue view <n> --comments` for every issue named. An "Agent Brief" or "Done when" comment is the contract; the body is context; each "Out of scope" list stands. If the spec issue has a "Module map" comment, it is the contract for where code goes. A brief that hands you review findings makes this a fix round: **Fix rounds** below adds two checks. A ticket that changes a rule or a definition runs the term search in **Fix rounds** on each term it changes, and reports every hit as *changed* or *still true*.
+1. Read the spec: `gh issue view <n> --comments` for every issue named. An "Agent Brief" or "Done when" comment is the contract; the body is context; each "Out of scope" list stands. If the spec issue has a "Module map" comment, it is the contract for where code goes. A brief that hands you review findings makes this a fix round: **Fix rounds** below adds its checks. A ticket that changes a rule or a definition runs the term search in **Fix rounds** on each term it changes, and reports every hit as *changed* or *still true*.
 2. Read the repo's CLAUDE.md, GLOSSARY.md (if present) and every ADR or file the issue points to. CLAUDE.md names the gate commands; use those exact commands. Read the `CODING_STANDARDS.md` rules the ticket names (its *Rules to watch* line), if it names any; leave the rest of the file until step 6.
 3. Confirm you are on the branch or worktree the orchestrator named, with a clean tree, based on the base branch it named. If not, stop and report.
 4. Build with the `tdd` skill: red, green, refactor, one acceptance criterion at a time. Each criterion gets its own test, named as a sentence, in the style of the existing tests. Prove each new test by breaking the rule it checks, watching it go red, then restoring the code by hand. When you break the code to watch a test fail, confirm the break changed the file before reading the test result.
@@ -45,12 +45,13 @@ Done when every acceptance criterion has a passing test and evidence, the suite 
 
 ## Fix rounds
 
-When a brief hands you review findings, do both checks after step 4 and before step 5, so the edits they cause go through steps 5 and 6, and again for any sentence a step 6 or step 8 fix changes:
+When a brief hands you review findings, do these checks after step 4 and before step 5, so the edits they cause go through steps 5 and 6, and again for any sentence a step 6 or step 8 fix changes:
 
 Fix the problem each finding names, using any wording the brief suggests only as a hint.
 
 - **Search every term a finding names.** Search the changed files and every doc that repeats it: the project's decisions compendium when it has one, else its ADRs, and its skills, glossary, README and changelog. Decide each hit: *changed*, or *still true* with the reason. For a finding about an absolute claim ("must", "only", "blocks until"), also search the claim's action words (merge, file, fix), since a sentence can state the same rule without the term.
 - **Compare each sentence you move or restructure, clause by clause.** Set the old and new side by side and confirm each clause still covers the same cases; a half-changed sentence or a narrowed one is what the next round finds.
+- **Edit docs only inside the doc scope.** A fix's **doc scope** is the doc sentences a finding names and the ones the fix made false. A CHANGELOG line joins the doc scope only when a fix changes what a consumer sees or does. List any other doc change you think is needed in your report as a proposed change; the orchestrator files it.
 - **Commit each finding's fix on its own,** so one fix can be reverted without the others.
 
 ## Report (under 350 words, not counting the term-search and fix-round lists)
@@ -64,3 +65,4 @@ Fix the problem each finding names, using any wording the brief suggests only as
 - Suggested CHANGELOG text, including what a consumer does on bumping the pin.
 - Anything you could not verify.
 - Each searched term with its hits marked *changed* or *still true*, on a fix round and on a ticket that changes a rule or a definition. On a fix round also, for each moved or restructured sentence, the clause-by-clause comparison.
+- On a fix round, each proposed doc change: the sentence and why.

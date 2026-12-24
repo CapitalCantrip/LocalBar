@@ -14,10 +14,10 @@ engineering knowledge. Run on a set-up project, every step finds its work
 already in place and changes nothing, so this is also the upgrade after a pin
 bump.
 
-The pin this skill belongs to: `v0.18.0`. Install line, used in step 2:
+The pin this skill belongs to: `v0.19.0`. Install line, used in step 2:
 
 ```bash
-uv tool install --with-executables-from coverage "quality-gates[coverage] @ git+https://github.com/CapitalCantrip/quality-gates@v0.18.0"
+uv tool install --with-executables-from coverage "quality-gates[coverage] @ git+https://github.com/CapitalCantrip/quality-gates@v0.19.0"
 ```
 
 Ask the builder only where a choice is theirs, in the form the `standards`
