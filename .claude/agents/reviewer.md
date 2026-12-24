@@ -34,9 +34,10 @@ Repo path, branch, fixed point (usually `main`), the issue numbers that form the
    - a path containing a folder separator or `..`;
    - unreadable bytes;
    - a file with valid syntax but the wrong layout;
+   - a link leading outside the project, one leading nowhere and one that loops; a folder or special file where a file is expected; a file or folder the process cannot read or write;
    - every other spelling of the same file: a symlink to it, an absolute path, a trailing slash, a Unicode-normalisation variant (NFC against NFD), and each further form the tool accepts, listed in your report.
 6. Check that docs, skills, README, CHANGELOG and the current-policy docs agree with each other and with the code. For every sentence the diff adds or changes in a skill, agent, `CODING_STANDARDS.md` or GLOSSARY file, a CHANGELOG, a README or a current-policy doc, name the `file:line` that makes it true; a sentence with no such line is a **hard** finding when it is a skill, agent, `CODING_STANDARDS.md` or GLOSSARY sentence, or is about one of the four things kind 1 of *Review rounds* names; any other is kind 5. Label each disagreement you find by the five kinds of *Review rounds* in `.claude/skills/implement-spec/SKILL.md`; report a kind 3 as a question for the builder that names both readings.
-7. On round 2+, confirm each earlier finding is fixed, or filed where *Review rounds* in `.claude/skills/implement-spec/SKILL.md` lets it be filed, and has not come back in other words.
+7. On round 2+, confirm each earlier finding is fixed, or filed where *Review rounds* in `.claude/skills/implement-spec/SKILL.md` lets it be filed, and has not come back in other words. Check each doc edit in the fix commits against the doc scope in *Fix briefs* in `.claude/skills/implement-spec/SKILL.md`: report as kind 1 any edit outside it.
 
 Done when every acceptance criterion has a verdict, every *review checks* check has its output line, every earlier finding has a verdict, and every finding carries real-run evidence or a `file:line`.
 

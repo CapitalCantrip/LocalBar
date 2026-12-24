@@ -29,3 +29,7 @@ and partial states (a CI failure after a clean round, a revert, a
 half-installed state, a stop after round 4) as well as the happy paths. The
 reviewer's real runs confirm the table rather than discover it (#278: the
 reviewer's scratch-repo runs found the design gaps in rounds 1, 2 and 4).
+
+A brief for code that writes into a project carries one scenario row for each
+odd form in the project's rule on writing into a project, giving the exit code
+and what is on disk afterwards.
