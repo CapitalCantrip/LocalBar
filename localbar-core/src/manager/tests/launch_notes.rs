@@ -3,11 +3,11 @@ use std::sync::mpsc;
 
 use super::*;
 
-const OTHER_PORT: u16 = 9000;
+pub(super) const OTHER_PORT: u16 = 9000;
 const THREADS: usize = 8;
 const ROUNDS: usize = 25;
-const LONG_ENOUGH_TO_FINISH_IF_NOTHING_BLOCKS: Duration = Duration::from_millis(200);
-const FINISH_WAIT: Duration = Duration::from_secs(20);
+pub(super) const LONG_ENOUGH_TO_FINISH_IF_NOTHING_BLOCKS: Duration = Duration::from_millis(200);
+pub(super) const FINISH_WAIT: Duration = Duration::from_secs(20);
 
 fn two_on_one_port() -> (Bench, Uuid, Uuid) {
     let (work, personal) = (instance("Work", ServerType::MlxLm, PORT), instance("Personal", ServerType::MlxLm, PORT));
@@ -28,7 +28,7 @@ fn files_in(folder: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().path()).collect()
 }
 
-fn in_background<T: Send + 'static>(action: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
+pub(super) fn in_background<T: Send + 'static>(action: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
     let (done, result) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = done.send(action());

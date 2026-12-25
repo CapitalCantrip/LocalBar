@@ -455,6 +455,46 @@ fn unnoted_phase(reg: &InstanceRegistry, id: Uuid, driver: &dyn ServerDriver, se
     shared_port_error(reg, id).unwrap_or(InstancePhase::Running)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveServer {
+    pub port: u16,
+    pub listening: bool,
+}
+
+pub fn live_server(
+    reg: &InstanceRegistry,
+    id: Uuid,
+    driver: &dyn ServerDriver,
+    seen: &Sighting,
+    was_stopped: bool,
+) -> Option<LiveServer> {
+    if let NoteSeen::Live(server) = &seen.note {
+        return Some(LiveServer { port: server.port, listening: seen.owner == ListenerOwner::ThisInstance });
+    }
+    let alive = if driver.manages_lifecycle() {
+        unnoted_phase(reg, id, driver, seen) != InstancePhase::Stopped
+    } else {
+        seen.port.health != HealthStatus::Unreachable || (seen.port.port_open && !was_stopped)
+    };
+    alive.then_some(LiveServer { port: reg.get_config(id)?.port, listening: true })
+}
+
+pub fn refuse_move_with_live_server(
+    reg: &InstanceRegistry,
+    id: Uuid,
+    driver: &dyn ServerDriver,
+    seen: &Sighting,
+) -> Result<(), String> {
+    let config = reg.get_config(id).ok_or_else(|| format!("no instance with id {id}"))?;
+    let may_be_idle = matches!(reg.get_phase(id), Some(InstancePhase::Stopped | InstancePhase::Error(_)));
+    let server_alive =
+        matches!(seen.note, NoteSeen::Live(_)) || unnoted_phase(reg, id, driver, seen) == InstancePhase::Running;
+    if may_be_idle && !server_alive {
+        return Ok(());
+    }
+    Err(format!("\"{}\" still has a server running, so its host or port can't change; stop it first", config.name))
+}
+
 fn server_vanished(driver: &dyn ServerDriver, seen: &Sighting) -> bool {
     !seen.note_changed_elsewhere && (!driver.manages_lifecycle() || !seen.port.port_open)
 }
@@ -529,7 +569,7 @@ fn shared_port_error(reg: &InstanceRegistry, id: Uuid) -> Option<InstancePhase> 
     shared_port_message(reg, id).map(|message| error_phase(InstanceErrorKind::PortConflict { port }, &message))
 }
 
-pub fn refuse_start_on_shared_port(reg: &mut InstanceRegistry, id: Uuid) -> Vec<LifecycleEvent> {
+pub fn refuse_on_shared_port(reg: &mut InstanceRegistry, id: Uuid) -> Vec<LifecycleEvent> {
     let Some(error) = shared_port_error(reg, id) else { return vec![] };
     reg.set_observed_phase(id, error.clone());
     vec![LifecycleEvent::PhaseChanged(id, error)]
@@ -577,18 +617,21 @@ pub fn fail_start(reg: &mut InstanceRegistry, id: Uuid, kind: InstanceErrorKind,
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopKill {
-    SpawnedChild,
+    NotedGroup,
     AdoptedPid,
     Nothing,
+    NoServer,
+}
+
+pub fn not_started_here_message(port: u16) -> String {
+    format!("LocalBar didn't start this server, so it wasn't stopped. It is still listening on port {port}.")
 }
 
 pub fn stop_outcome(kill: StopKill, port: u16, port_still_open: bool) -> Result<(), String> {
     match (kill, port_still_open) {
-        (StopKill::Nothing, true) => Err(format!(
-            "LocalBar didn't start this server, so it wasn't stopped. It is still listening on port {port}."
-        )),
+        (StopKill::Nothing, true) => Err(not_started_here_message(port)),
         (StopKill::AdoptedPid, true) => Err(format!("The server was stopped, but port {port} is still in use.")),
-        (StopKill::SpawnedChild, _) | (_, false) => Ok(()),
+        (StopKill::NotedGroup | StopKill::NoServer, _) | (_, false) => Ok(()),
     }
 }
 
@@ -1613,8 +1656,9 @@ mod tests {
     }
 
     #[test]
-    fn stop_of_spawned_child_succeeds_even_if_port_still_open() {
-        assert_eq!(stop_outcome(StopKill::SpawnedChild, 8090, true), Ok(()));
+    fn stop_of_a_noted_group_or_of_nothing_running_succeeds_even_if_a_stranger_has_the_port() {
+        assert_eq!(stop_outcome(StopKill::NotedGroup, 8090, true), Ok(()));
+        assert_eq!(stop_outcome(StopKill::NoServer, 8090, true), Ok(()));
     }
 
     #[test]

@@ -2,25 +2,25 @@ use std::sync::mpsc;
 
 use super::*;
 
-const OLLAMA_PORT: u16 = 11434;
-const ANOTHER_MACHINE: &str = "192.0.2.1";
+pub(super) const OLLAMA_PORT: u16 = 11434;
+pub(super) const ANOTHER_MACHINE: &str = "192.0.2.1";
 const LOCK_WAIT: Duration = Duration::from_secs(20);
-const SHARED_PORT_MESSAGE: &str = "Port 11434 is taken. An Ollama server is already running on this port, but \"Work\" and \"Personal\" both use it, so LocalBar can't tell which one it belongs to. Stop that server where you started it, or give each instance its own port.";
+pub(super) const SHARED_PORT_MESSAGE: &str = "Port 11434 is taken. An Ollama server is already running on this port, but \"Work\" and \"Personal\" both use it, so LocalBar can't tell which one it belongs to. Stop that server where you started it, or give each instance its own port.";
 
-fn pair(types: [ServerType; 2], port: u16) -> (Bench, Uuid, Uuid) {
+pub(super) fn pair(types: [ServerType; 2], port: u16) -> (Bench, Uuid, Uuid) {
     let (work, personal) = (instance("Work", types[0], port), instance("Personal", types[1], port));
     (bench(&[work.clone(), personal.clone()]), work.id, personal.id)
 }
 
-fn two_mlx_servers() -> (Bench, Uuid, Uuid) {
+pub(super) fn two_mlx_servers() -> (Bench, Uuid, Uuid) {
     pair([ServerType::MlxLm, ServerType::MlxLm], PORT)
 }
 
-fn port_conflict() -> InstanceErrorKind {
+pub(super) fn port_conflict() -> InstanceErrorKind {
     InstanceErrorKind::PortConflict { port: PORT }
 }
 
-fn mid_switch(outcome: Option<Result<(), String>>) -> (Bench, Uuid) {
+pub(super) fn mid_switch(outcome: Option<Result<(), String>>) -> (Bench, Uuid) {
     let config = instance("Work", ServerType::Ollama, PORT);
     let id = config.id;
     let mut registry = registry_of(Box::new(InMemoryPersistence::default()), &[config]);
@@ -34,19 +34,19 @@ fn mid_switch(outcome: Option<Result<(), String>>) -> (Bench, Uuid) {
 }
 
 impl Bench {
-    fn refreshed(&self, id: Uuid) -> InstancePhase {
+    pub(super) fn refreshed(&self, id: Uuid) -> InstancePhase {
         self.manager.refresh();
         self.phase(id)
     }
 
-    fn refreshed_error(&self, id: Uuid) -> (InstanceErrorKind, String) {
+    pub(super) fn refreshed_error(&self, id: Uuid) -> (InstanceErrorKind, String) {
         match self.refreshed(id) {
             InstancePhase::Error(e) => (e.kind, e.message),
             other => panic!("expected an error, got {other:?}"),
         }
     }
 
-    fn refreshed_error_kind(&self, id: Uuid) -> InstanceErrorKind {
+    pub(super) fn refreshed_error_kind(&self, id: Uuid) -> InstanceErrorKind {
         self.refreshed_error(id).0
     }
 
@@ -54,26 +54,26 @@ impl Bench {
         self.manager.snapshot().into_iter().find(|s| s.id == id).unwrap().pid
     }
 
-    fn answer(&self, health: HealthStatus) {
+    pub(super) fn answer(&self, health: HealthStatus) {
         *self.health.lock().unwrap() = health;
     }
 
-    fn recognise(&self, recognises: bool) {
+    pub(super) fn recognise(&self, recognises: bool) {
         *self.recognises.lock().unwrap() = recognises;
     }
 
-    fn server_started_by_hand(&self, port: u16) -> u32 {
+    pub(super) fn server_started_by_hand(&self, port: u16) -> u32 {
         let pid = self.host.add_process("mlx_lm.server");
         self.host.listen(pid, port);
         pid
     }
 
-    fn unrelated_listener(&self) -> u32 {
+    pub(super) fn unrelated_listener(&self) -> u32 {
         self.recognise(false);
         self.server_started_by_hand(PORT)
     }
 
-    fn crash(&self, pid: u32) {
+    pub(super) fn crash(&self, pid: u32) {
         self.host.exit(pid);
         self.answer(HealthStatus::Unreachable);
     }
@@ -565,6 +565,7 @@ fn a_failed_stop_that_cleared_a_dead_note_itself_stays_an_error() {
     b.crash(crashed);
     b.manager.refresh();
     b.unrelated_listener();
+    b.answer(HealthStatus::Healthy);
     b.manager.stop(id).unwrap_err();
     assert!(!b.note_file(id).exists());
     assert_eq!(b.refreshed_error_kind(id), InstanceErrorKind::StopFailed);
@@ -639,9 +640,7 @@ fn a_local_process_on_the_same_port_number_has_nothing_to_do_with_an_external_in
 
 #[test]
 fn no_probe_runs_while_the_registry_is_locked() {
-    let config = instance("Work", ServerType::MlxLm, PORT);
-    let neighbour = instance("Personal", ServerType::MlxLm, PORT);
-    let b = bench(&[config.clone(), neighbour.clone()]);
+    let (b, work, personal) = two_mlx_servers();
     let blocked = Arc::new(Mutex::new(Vec::new()));
     let (manager, seen) = (b.manager.clone(), blocked.clone());
     let check: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -652,13 +651,19 @@ fn no_probe_runs_while_the_registry_is_locked() {
     *b.during_health_check.lock().unwrap() = check.clone();
     b.host.during_every_probe(move || check());
 
-    let pid = b.launch(config.id);
+    let pid = b.launch(work);
     b.become_healthy(pid);
     b.manager.refresh();
     b.crash(pid);
     b.manager.refresh();
-    b.server_started_by_hand(PORT);
+    let server = b.server_started_by_hand(PORT);
     b.manager.refresh();
+    b.crash(server);
+    assert_eq!(b.manager.change_endpoint(work, "localhost", PORT), Ok(()));
+    b.launch(personal);
+    assert_eq!(b.manager.stop(personal), Ok(StopOutcome::Stopped));
+    b.launch(personal);
+    assert_eq!(b.manager.remove(personal), Ok(Removal::Removed));
     let blocked = blocked.lock().unwrap();
     assert!(!blocked.is_empty() && !blocked.contains(&true), "{blocked:?}");
 }

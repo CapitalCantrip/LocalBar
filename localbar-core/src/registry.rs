@@ -30,6 +30,14 @@ pub struct InstanceRegistry {
     launches: HashMap<Uuid, Launch>,
 }
 
+fn endpoints_on<'a>(
+    instance: &ServerInstanceConfig,
+    configs: impl Iterator<Item = &'a ServerInstanceConfig>,
+) -> HashMap<Uuid, (&'a str, u16, ServerType)> {
+    let relevant = configs.filter(|c| c.id == instance.id || c.port == instance.port);
+    relevant.map(|c| (c.id, (c.host.as_str(), c.port, c.server_type))).collect()
+}
+
 impl InstanceRegistry {
     pub fn new(persistence: Box<dyn Persistence>) -> Self {
         Self {
@@ -58,6 +66,27 @@ impl InstanceRegistry {
         self.adopted_pids.remove(&id);
         self.launches.remove(&id);
         Ok(())
+    }
+
+    pub(crate) fn change_saved_elsewhere(&self, id: Uuid) -> Result<Option<String>, String> {
+        let Some(config) = self.get_config(id) else { return Ok(None) };
+        let saved = self.persistence.load_instances()?;
+        if !saved.iter().any(|c| c.id == id) {
+            return Ok(Some(format!("\"{}\" has been removed from LocalBar, so nothing was done", config.name)));
+        }
+        let unchanged = endpoints_on(config, saved.iter()) == endpoints_on(config, self.all_configs());
+        Ok((!unchanged).then(|| {
+            format!(
+                "\"{}\" or another instance on its port was just changed in LocalBar, so nothing was done. Try again.",
+                config.name
+            )
+        }))
+    }
+
+    pub(crate) fn remove_and_save(&mut self, id: Uuid) -> Result<(), String> {
+        let remaining: Vec<_> = self.all_configs().filter(|c| c.id != id).cloned().collect();
+        self.persistence.save_instances(&remaining)?;
+        self.remove_instance(id)
     }
 
     pub fn set_phase(&mut self, id: Uuid, phase: InstancePhase) -> Result<(), String> {
@@ -95,6 +124,17 @@ impl InstanceRegistry {
             Some(r) => { f(&mut r.config); Ok(()) }
             None => Err(format!("update_config: no instance with id {id}")),
         }
+    }
+
+    pub(crate) fn move_and_save(&mut self, id: Uuid, host: &str, port: u16) -> Result<(), String> {
+        let before = self.get_config(id).cloned();
+        self.update_config(id, |config| {
+            config.host = host.to_string();
+            config.port = port;
+        })?;
+        self.save().inspect_err(|_| {
+            before.into_iter().for_each(|old| drop(self.update_config(id, |config| *config = old)));
+        })
     }
 
     pub fn all_configs(&self) -> impl Iterator<Item = &ServerInstanceConfig> {

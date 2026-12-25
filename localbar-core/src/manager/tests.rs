@@ -1,5 +1,9 @@
+mod endpoint;
 mod launch_notes;
 mod refresh;
+mod removal;
+mod saved_changes;
+mod stop;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -95,6 +99,7 @@ fn registry_of(persistence: Box<dyn Persistence>, configs: &[ServerInstanceConfi
     configs.iter().for_each(|config| {
         registry.add_instance(config.clone());
     });
+    drop(registry.save());
     registry
 }
 
@@ -380,13 +385,6 @@ fn the_next_refresh_is_soon_while_starting_and_slower_with_no_window_visible() {
     assert_eq!(b.manager.next_refresh_wait(false), Duration::from_secs(60));
     b.launch(id);
     assert_eq!(b.manager.next_refresh_wait(false), Duration::from_millis(500));
-}
-
-#[test]
-fn port_edits_and_removal_are_refused_until_they_are_built() {
-    let (b, id) = one_server();
-    assert!(b.manager.change_endpoint(id, "127.0.0.1", 9000).is_err());
-    assert!(b.manager.remove(id).is_err());
 }
 
 #[test]

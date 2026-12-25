@@ -5,6 +5,7 @@ mod port_lock;
 mod tests;
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
@@ -14,8 +15,9 @@ use uuid::Uuid;
 use crate::driver::{HealthStatus, LaunchPlan, ServerDriver};
 use crate::host::{ProcessHost, SpawnError, SpawnSpec};
 use crate::lifecycle::{
-    self, LifecycleEvent, Listener, ListenerOwner, NoteSeen, NotedServer, PortProbe, Sighting, StopKill,
+    self, LifecycleEvent, Listener, ListenerOwner, LiveServer, NoteSeen, NotedServer, PortProbe, Sighting, StopKill,
 };
+use crate::net::is_local_ip;
 use crate::registry::InstanceRegistry;
 use crate::types::{InstanceErrorKind, InstancePhase, ServerInstanceConfig, ServerType};
 
@@ -32,7 +34,6 @@ const REFRESH_ATTEMPTS: usize = 3;
 const WAIT_WHILE_STARTING: Duration = Duration::from_millis(500);
 const WAIT_WITH_WINDOW_VISIBLE: Duration = Duration::from_secs(5);
 const WAIT_IN_BACKGROUND: Duration = Duration::from_secs(60);
-const NOT_BUILT: &str = "this isn't available through the manager yet";
 
 pub type DriverFactory = Arc<dyn Fn(&InstanceRegistry, &ServerInstanceConfig) -> Box<dyn ServerDriver> + Send + Sync>;
 pub type EventSink = Arc<dyn Fn(&LifecycleEvent) + Send + Sync>;
@@ -48,6 +49,58 @@ pub enum StartOutcome {
 pub enum StopOutcome {
     Stopped,
     NotRunning,
+}
+
+#[must_use = "the instance's server may still be running, and the user has to be told"]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Removal {
+    Removed,
+    ServerLeftRunning(LeftServer),
+    ServerLeftToOthers(SharedServer),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftServer {
+    pub name: String,
+    pub port: u16,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedServer {
+    pub name: String,
+    pub port: u16,
+    pub others: Vec<String>,
+    pub stop_failure: Option<String>,
+}
+
+impl fmt::Display for SharedServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { name, port, others, stop_failure } = self;
+        let names = others.iter().map(|other| format!("\"{other}\"")).collect::<Vec<_>>().join(", ");
+        if let Some(failure) = stop_failure {
+            let also = if others.len() == 1 { "uses" } else { "use" };
+            return write!(
+                f,
+                "\"{name}\" was removed, but LocalBar couldn't stop its server, which is still running on port {port}. {names} {also} that port too. Why it wasn't stopped: {failure}"
+            );
+        }
+        let whose = match others.as_slice() {
+            [_] => "uses that port too, so it may be that instance's server",
+            _ => "use that port too, so it may be one of theirs",
+        };
+        write!(f, "\"{name}\" was removed. The server on port {port} is still running. {names} {whose}.")
+    }
+}
+
+impl fmt::Display for LeftServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { name, port, reason } = self;
+        write!(
+            f,
+            "\"{name}\" was removed, but its server is still running on port {port}. LocalBar no longer manages it, so you must stop it where you started it. Why it wasn't stopped: {reason}"
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -100,12 +153,34 @@ struct Neighbour {
     note: Option<LaunchNote>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum StopTarget {
     NotedGroup(u32),
     FoundListener(u32),
-    NoServerFound,
-    AnotherInstancesServer,
+    OutOfReach,
+    NoServer,
+    OnSharedPort { refusal: String },
+}
+
+struct StopFailure {
+    reason: String,
+    server_survived: bool,
+}
+
+impl From<String> for StopFailure {
+    fn from(reason: String) -> Self {
+        Self { reason, server_survived: false }
+    }
+}
+
+impl StopFailure {
+    fn survived(reason: String) -> Self {
+        Self { reason, server_survived: true }
+    }
+
+    fn of_survivor(self) -> Option<String> {
+        self.server_survived.then_some(self.reason)
+    }
 }
 
 pub struct ManagerParts {
@@ -157,6 +232,7 @@ impl InstanceManager {
 
     pub fn start(&self, id: Uuid) -> Result<StartOutcome, String> {
         let held = self.hold_ports(id)?;
+        self.change_saved_elsewhere(id)?.map_or(Ok(()), Err)?;
         let _turn = self.take_turn(id);
         let subject = self.subject(id)?;
         self.remember_note(id, subject.note.clone());
@@ -172,12 +248,10 @@ impl InstanceManager {
         let _turn = self.take_turn(id);
         let subject = self.subject(id)?;
         self.remember_note(id, subject.note.clone());
-        let target = self.stop_target(&subject, &held)?;
-        let grace = self.begin_stop(id, &*subject.driver);
-        let result = self.end(&subject.config, target, grace, &held);
-        let events = lifecycle::finish_stop(&mut self.lock().registry, id, &result);
-        self.emit(events);
-        result
+        if !matches!(self.live_note(&subject), Ok(Some(_))) {
+            self.change_saved_elsewhere(id).unwrap_or_default().map_or(Ok(()), Err)?;
+        }
+        self.stop_server(&subject, &held).map_err(|failure| failure.reason)
     }
 
     pub fn refresh(&self) {
@@ -198,12 +272,28 @@ impl InstanceManager {
         }
     }
 
-    pub fn change_endpoint(&self, _id: Uuid, _host: &str, _port: u16) -> Result<(), String> {
-        Err(NOT_BUILT.to_string())
+    pub fn change_endpoint(&self, id: Uuid, host: &str, port: u16) -> Result<(), String> {
+        self.move_if_idle(id, host, port)?;
+        self.refresh_instance(id);
+        Ok(())
     }
 
-    pub fn remove(&self, _id: Uuid) -> Result<(), String> {
-        Err(NOT_BUILT.to_string())
+    pub fn remove(&self, id: Uuid) -> Result<Removal, String> {
+        let held = self.hold_ports(id)?;
+        self.refresh_instance(id);
+        let _turn = self.take_turn(id);
+        let subject = self.subject(id)?;
+        self.remember_note(id, subject.note.clone());
+        let left = self.stop_before_removal(&subject, &held);
+        self.lock().registry.remove_and_save(id)?;
+        let Some((server, failure)) = left else { return Ok(Removal::Removed) };
+        let ServerInstanceConfig { name, host, .. } = subject.config;
+        let others = self.others_showing(server, &host);
+        Ok(if others.is_empty() {
+            Removal::ServerLeftRunning(LeftServer { name, port: server.port, reason: failure.reason })
+        } else {
+            Removal::ServerLeftToOthers(SharedServer { name, port: server.port, others, stop_failure: failure.of_survivor() })
+        })
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -220,9 +310,13 @@ impl InstanceManager {
 
     fn subject(&self, id: Uuid) -> Result<Subject, String> {
         let mut subject = self.unread_subject(id)?;
-        subject.note = self.notes.read(id);
-        subject.neighbours.iter_mut().for_each(|n| n.note = self.notes.read(n.config.id));
+        subject.note = self.note_of(&subject.config);
+        subject.neighbours.iter_mut().for_each(|n| n.note = self.note_of(&n.config));
         Ok(subject)
+    }
+
+    fn note_of(&self, config: &ServerInstanceConfig) -> Option<LaunchNote> {
+        (config.server_type != ServerType::External).then(|| self.notes.read(config.id)).flatten()
     }
 
     fn unread_subject(&self, id: Uuid) -> Result<Subject, String> {
@@ -236,17 +330,19 @@ impl InstanceManager {
     }
 
     fn notes_unchanged(&self, subject: &Subject) -> bool {
-        self.notes.read(subject.config.id) == subject.note
-            && subject.neighbours.iter().all(|n| self.notes.read(n.config.id) == n.note)
+        self.note_of(&subject.config) == subject.note
+            && subject.neighbours.iter().all(|n| self.note_of(&n.config) == n.note)
     }
 
     fn remember_note(&self, id: Uuid, note: Option<LaunchNote>) {
         self.lock().activity.entry(id).or_default().last_note = note;
     }
 
-    fn delete_note(&self, id: Uuid, held: &HeldPorts) -> Result<(), String> {
-        self.notes.delete(id, held)?;
-        self.remember_note(id, None);
+    fn delete_note(&self, config: &ServerInstanceConfig, held: &HeldPorts) -> Result<(), String> {
+        if config.server_type != ServerType::External {
+            self.notes.delete(config.id, held)?;
+        }
+        self.remember_note(config.id, None);
         Ok(())
     }
 
@@ -255,7 +351,7 @@ impl InstanceManager {
         if config.server_type == ServerType::External {
             return Ok(vec![]);
         }
-        let noted = self.notes.read(id).map(|note| note.port);
+        let noted = self.note_of(&config).map(|note| note.port);
         Ok(noted.into_iter().chain([config.port]).collect())
     }
 
@@ -287,8 +383,9 @@ impl InstanceManager {
     fn sight(&self, subject: &Subject) -> Result<Sighting, String> {
         let note = self.look_at_note(subject)?;
         let noted_port = if let NoteSeen::Live(server) = &note { Some(server.port) } else { None };
-        let port = self.probe(subject, noted_port.unwrap_or(subject.config.port));
-        let owner = self.owner_of(subject, port.listener.as_ref())?;
+        let number = noted_port.unwrap_or(subject.config.port);
+        let port = self.probe(subject, number);
+        let owner = self.owner_of(subject, number, port.listener.as_ref())?;
         let note_changed_elsewhere = subject.activity.last_note != subject.note;
         Ok(Sighting { note, note_changed_elsewhere, port, owner })
     }
@@ -307,13 +404,14 @@ impl InstanceManager {
         })
     }
 
-    fn owner_of(&self, subject: &Subject, listener: Option<&Listener>) -> Result<ListenerOwner, String> {
+    fn owner_of(&self, subject: &Subject, port: u16, listener: Option<&Listener>) -> Result<ListenerOwner, String> {
         let Some(listener) = listener else { return Ok(ListenerOwner::NoInstance) };
         let group = self.host.process_group(listener.pid)?;
         if self.live_note(subject)?.is_some_and(|(note, _)| note.pid == group) {
             return Ok(ListenerOwner::ThisInstance);
         }
-        let holder = self.live_neighbour(subject, |note| note.pid == group)?;
+        let noted = self.live_neighbour(subject, |note| note.pid == group)?;
+        let holder = noted.or_else(|| only_neighbour_recognising(subject, port, listener));
         Ok(holder.map_or(ListenerOwner::NoInstance, ListenerOwner::AnotherInstance))
     }
 
@@ -337,7 +435,7 @@ impl InstanceManager {
 
     fn port_holder(&self, subject: &Subject, probe: &PortProbe) -> Result<Option<String>, String> {
         let ServerInstanceConfig { server_type, port, .. } = subject.config;
-        match self.owner_of(subject, probe.listener.as_ref())? {
+        match self.owner_of(subject, port, probe.listener.as_ref())? {
             ListenerOwner::AnotherInstance(name) => Ok(Some(name)),
             _ if probe.listener.is_some() || server_type == ServerType::External => Ok(None),
             _ => self.live_neighbour(subject, |note| note.port == port),
@@ -368,7 +466,7 @@ impl InstanceManager {
         };
         let Some(events) = begun else { return self.already_under_way(id) };
         self.emit(events);
-        self.delete_note(id, held).map_err(|e| self.start_failed(id, InstanceErrorKind::LaunchFailed, e))?;
+        self.delete_note(&subject.config, held).map_err(|e| self.start_failed(id, InstanceErrorKind::LaunchFailed, e))?;
 
         let probe = self.probe_unclaimed_port(subject)?;
         let (plan, events) = lifecycle::finish_start(&mut self.lock().registry, id, &*subject.driver, &probe);
@@ -390,12 +488,16 @@ impl InstanceManager {
         }
         match self.shared_port_message(id) {
             Some(message) if lifecycle::serves(&*subject.driver, &probe) => {
-                let events = lifecycle::refuse_start_on_shared_port(&mut self.lock().registry, id);
+                let events = lifecycle::refuse_on_shared_port(&mut self.lock().registry, id);
                 self.emit(events);
                 Err(message)
             }
             _ => Ok(probe),
         }
+    }
+
+    fn change_saved_elsewhere(&self, id: Uuid) -> Result<Option<String>, String> {
+        self.lock().registry.change_saved_elsewhere(id)
     }
 
     fn shared_port_message(&self, id: Uuid) -> Option<String> {
@@ -484,20 +586,45 @@ impl InstanceManager {
         Duration::from_secs_f64(plan.grace_secs.max(0.0))
     }
 
+    fn stop_server(&self, subject: &Subject, held: &HeldPorts) -> Result<StopOutcome, StopFailure> {
+        let id = subject.config.id;
+        let grace = self.begin_stop(id, &*subject.driver);
+        let target = self.stop_target(subject, held);
+        if let Ok(StopTarget::OnSharedPort { refusal }) = target {
+            let events = lifecycle::refuse_on_shared_port(&mut self.lock().registry, id);
+            self.emit(events);
+            return Err(refusal.into());
+        }
+        let result =
+            target.map_err(StopFailure::from).and_then(|target| self.end(&subject.config, target, grace, held));
+        let shown = result.as_ref().map_err(|failure| failure.reason.clone());
+        let events = lifecycle::finish_stop(&mut self.lock().registry, id, &shown);
+        self.emit(events);
+        result
+    }
+
     fn stop_target(&self, subject: &Subject, held: &HeldPorts) -> Result<StopTarget, String> {
         if let Some((note, _)) = self.live_note(subject)? {
             return Ok(StopTarget::NotedGroup(note.pid));
         }
-        self.delete_note(subject.config.id, held)?;
-        let listener = self.listener(subject.config.server_type, subject.config.port);
-        if matches!(self.owner_of(subject, listener.as_ref())?, ListenerOwner::AnotherInstance(_)) {
-            return Ok(StopTarget::AnotherInstancesServer);
+        self.delete_note(&subject.config, held)?;
+        let ServerInstanceConfig { id, server_type, port, .. } = subject.config;
+        if server_type == ServerType::External {
+            return Ok(StopTarget::OutOfReach);
+        }
+        let listener = self.listener(server_type, port);
+        if matches!(self.owner_of(subject, port, listener.as_ref())?, ListenerOwner::AnotherInstance(_)) {
+            return Ok(StopTarget::NoServer);
         }
         let recognised = lifecycle::recognised_pid(&*subject.driver, listener.as_ref());
-        match self.shared_port_message(subject.config.id) {
-            Some(refusal) if recognised.is_some() || self.answers(subject) => Err(refusal),
-            _ => Ok(recognised.map_or(StopTarget::NoServerFound, StopTarget::FoundListener)),
+        if recognised.is_none() && !self.answers(subject) {
+            return Ok(StopTarget::NoServer);
         }
+        Ok(match (self.shared_port_message(id), recognised) {
+            (Some(refusal), _) => StopTarget::OnSharedPort { refusal },
+            (None, Some(pid)) => StopTarget::FoundListener(pid),
+            (None, None) => StopTarget::OutOfReach,
+        })
     }
 
     fn end(
@@ -506,28 +633,81 @@ impl InstanceManager {
         target: StopTarget,
         grace: Duration,
         held: &HeldPorts,
-    ) -> Result<StopOutcome, String> {
-        match target {
+    ) -> Result<StopOutcome, StopFailure> {
+        let (kill, outcome) = match target {
             StopTarget::NotedGroup(group) => {
-                self.host.stop_group(group, grace)?;
-                self.delete_note(config.id, held)?;
-                Ok(StopOutcome::Stopped)
+                self.host.stop_group(group, grace).map_err(StopFailure::survived)?;
+                self.delete_note(config, held)?;
+                (StopKill::NotedGroup, StopOutcome::Stopped)
             }
             StopTarget::FoundListener(pid) => {
-                self.host.stop(pid, grace)?;
-                self.stop_verdict(StopKill::AdoptedPid, config).map(|()| StopOutcome::Stopped)
+                self.host.stop(pid, grace).map_err(StopFailure::survived)?;
+                (StopKill::AdoptedPid, StopOutcome::Stopped)
             }
-            StopTarget::NoServerFound => self.stop_verdict(StopKill::Nothing, config).map(|()| StopOutcome::NotRunning),
-            StopTarget::AnotherInstancesServer => Ok(StopOutcome::NotRunning),
-        }
-    }
-
-    fn stop_verdict(&self, kill: StopKill, config: &ServerInstanceConfig) -> Result<(), String> {
-        lifecycle::stop_outcome(kill, config.port, self.host.port_is_open(&config.host, config.port))
+            StopTarget::OutOfReach => (StopKill::Nothing, StopOutcome::NotRunning),
+            StopTarget::NoServer | StopTarget::OnSharedPort { .. } => (StopKill::NoServer, StopOutcome::NotRunning),
+        };
+        let port_still_open = self.host.port_is_open(&config.host, config.port);
+        lifecycle::stop_outcome(kill, config.port, port_still_open)?;
+        Ok(outcome)
     }
 
     fn answers(&self, subject: &Subject) -> bool {
         subject.driver.health_check(&subject.config) == HealthStatus::Healthy
+    }
+
+    fn stop_before_removal(&self, subject: &Subject, held: &HeldPorts) -> Option<(LiveServer, StopFailure)> {
+        let ServerInstanceConfig { id, port, .. } = subject.config;
+        let was_stopped = self.shows_stopped(id);
+        if was_stopped && self.server_left(subject, was_stopped).is_none() {
+            return None;
+        }
+        let noted_port = self.live_note(subject).ok().flatten().map(|(note, _)| note.port);
+        let stopped = self.stop_server(subject, held);
+        if matches!(stopped, Ok(StopOutcome::Stopped)) {
+            return None;
+        }
+        let survivor = stopped.as_ref().is_err_and(|failure| failure.server_survived);
+        let unseen = survivor.then_some(LiveServer { port: noted_port.unwrap_or(port), listening: false });
+        let left = self.server_left_now(id, was_stopped).or(unseen)?;
+        Some((left, stopped.err().unwrap_or_else(|| lifecycle::not_started_here_message(left.port).into())))
+    }
+
+    fn shows_stopped(&self, id: Uuid) -> bool {
+        self.lock().registry.get_phase(id) == Some(&InstancePhase::Stopped)
+    }
+
+    fn server_left_now(&self, id: Uuid, was_stopped: bool) -> Option<LiveServer> {
+        self.server_left(&self.subject(id).ok()?, was_stopped)
+    }
+
+    fn server_left(&self, subject: &Subject, was_stopped: bool) -> Option<LiveServer> {
+        let ServerInstanceConfig { id, port, .. } = subject.config;
+        match self.sight(subject) {
+            Ok(seen) => lifecycle::live_server(&self.lock().registry, id, &*subject.driver, &seen, was_stopped),
+            Err(_) => Some(LiveServer { port, listening: false }),
+        }
+    }
+
+    fn others_showing(&self, server: LiveServer, host: &str) -> Vec<String> {
+        let on_port = |c: &&ServerInstanceConfig| c.port == server.port && same_machine(&c.host, host);
+        let others: Vec<ServerInstanceConfig> =
+            self.lock().registry.all_configs().filter(on_port).cloned().collect();
+        let shows = |c: &ServerInstanceConfig| self.server_left_now(c.id, self.shows_stopped(c.id)) == Some(server);
+        others.into_iter().filter(shows).map(|c| c.name).collect()
+    }
+
+    fn move_if_idle(&self, id: Uuid, host: &str, port: u16) -> Result<(), String> {
+        let _held = self.hold_ports(id)?;
+        self.refresh_instance(id);
+        let _turn = self.take_turn(id);
+        let subject = self.subject(id)?;
+        let seen = self.sight(&subject)?;
+        let mut state = self.lock();
+        lifecycle::refuse_move_with_live_server(&state.registry, id, &*subject.driver, &seen)?;
+        state.registry.move_and_save(id, host, port)?;
+        lifecycle::accept_new_evidence(&mut state.registry, id);
+        Ok(())
     }
 
     fn refresh_instance(&self, id: Uuid) {
@@ -569,6 +749,23 @@ impl InstanceManager {
         activity.changes += u64::from(!events.is_empty());
         events
     }
+}
+
+fn same_machine(one: &str, other: &str) -> bool {
+    one == other || (is_this_machine(one) && is_this_machine(other))
+}
+
+fn is_this_machine(host: &str) -> bool {
+    host == "localhost" || host.parse().is_ok_and(is_local_ip)
+}
+
+fn only_neighbour_recognising(subject: &Subject, port: u16, listener: &Listener) -> Option<String> {
+    let recognises = |driver: &dyn ServerDriver| lifecycle::recognised_pid(driver, Some(listener)).is_some();
+    if recognises(&*subject.driver) {
+        return None;
+    }
+    let mut owners = subject.neighbours.iter().filter(|n| n.config.port == port && recognises(&*n.driver));
+    owners.next().filter(|_| owners.next().is_none()).map(|n| n.config.name.clone())
 }
 
 fn spawn_spec(plan: LaunchPlan, log_file: &Path) -> SpawnSpec {

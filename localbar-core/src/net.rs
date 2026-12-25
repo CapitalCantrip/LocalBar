@@ -8,14 +8,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 pub fn port_is_open(host: &str, port: u16) -> bool {
     let Ok(mut addrs) = (host, port).to_socket_addrs() else { return false };
     let Some(addr) = addrs.next() else { return false };
-    if is_local(&addr) { probe_both_loopback_families(port) } else { connect_probe(addr) }
+    if is_local_ip(addr.ip()) { probe_both_loopback_families(port) } else { connect_probe(addr) }
 }
 
-fn is_local(addr: &SocketAddr) -> bool {
-    match addr.ip() {
-        IpAddr::V4(ip) => ip.is_loopback() || ip.is_unspecified(),
-        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unspecified(),
-    }
+pub(crate) fn is_local_ip(ip: IpAddr) -> bool {
+    ip.is_loopback() || ip.is_unspecified()
 }
 
 fn probe_both_loopback_families(port: u16) -> bool {
