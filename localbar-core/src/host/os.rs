@@ -35,6 +35,7 @@ impl ProcessHost for OsProcessHost {
 #[cfg(unix)]
 mod platform {
     use std::fs::File;
+    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -75,7 +76,12 @@ mod platform {
         if let Some(folder) = spec.log_file.parent() {
             std::fs::create_dir_all(folder)?;
         }
-        let log = File::create(&spec.log_file)?;
+        let log = File::options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&spec.log_file)?;
         let copy = log.try_clone()?;
         Ok((log, copy))
     }

@@ -12,7 +12,7 @@ const PORT: u16 = 8080;
 const PAST_THE_STARTUP_TIMEOUT: Duration = Duration::from_secs(31);
 
 struct Bench {
-    manager: InstanceManager,
+    manager: Arc<InstanceManager>,
     host: Arc<FakeProcessHost>,
     clock: Arc<HandClock>,
     health: Arc<Mutex<HealthStatus>>,
@@ -55,14 +55,14 @@ fn bench_with(persistence: Box<dyn Persistence>, configs: &[ServerInstanceConfig
     let health = Arc::new(Mutex::new(HealthStatus::Unreachable));
     let recognises = Arc::new(Mutex::new(true));
     let events = Arc::new(Mutex::new(Vec::new()));
-    let manager = InstanceManager::new(ManagerParts {
+    let manager = Arc::new(InstanceManager::new(ManagerParts {
         registry,
         host: host.clone(),
         drivers: mock_drivers(health.clone(), recognises.clone()),
         clock: clock.clone(),
         events: phase_recorder(events.clone()),
         data_dir: PathBuf::from("/data"),
-    });
+    }));
     Bench { manager, host, clock, health, recognises, events }
 }
 
@@ -307,4 +307,48 @@ fn port_edits_and_removal_are_refused_until_they_are_built() {
     let (b, id) = one_server();
     assert!(b.manager.change_endpoint(id, "127.0.0.1", 9000).is_err());
     assert!(b.manager.remove(id).is_err());
+}
+
+#[test]
+fn a_stop_that_leaves_the_port_in_use_is_not_reported_as_success() {
+    let (b, id) = one_server();
+    b.launch(id);
+    let other = b.host.add_process("something else");
+    b.host.listen(other, PORT);
+    assert!(b.manager.stop(id).unwrap_err().contains("still in use"));
+    assert_eq!(b.error_kind(id), InstanceErrorKind::StopFailed);
+}
+
+#[test]
+fn a_launched_process_that_already_exited_is_not_signalled() {
+    let (b, id) = one_server();
+    let pid = b.launch(id);
+    b.host.exit(pid);
+    assert_eq!(b.manager.stop(id), Ok(StopOutcome::NotRunning));
+    assert_eq!(b.host.stopped(), Vec::<u32>::new());
+}
+
+#[test]
+fn a_server_stopped_while_it_is_being_spawned_is_ended_and_the_start_fails() {
+    let (b, id) = one_server();
+    let manager = b.manager.clone();
+    b.host.during_next_spawn(move || {
+        manager.stop(id).unwrap();
+    });
+    assert!(b.manager.start(id).unwrap_err().contains("stopped while it was starting"));
+    assert_eq!(b.host.stopped().len(), 1);
+    assert_eq!(b.phase(id), InstancePhase::Stopped);
+}
+
+#[test]
+fn a_second_stop_while_one_is_under_way_is_refused() {
+    let (b, id) = one_server();
+    let pid = b.launch(id);
+    let manager = b.manager.clone();
+    let second = Arc::new(Mutex::new(None));
+    let seen = second.clone();
+    b.host.during_next_stop(move || *seen.lock().unwrap() = Some(manager.stop(id)));
+    assert_eq!(b.manager.stop(id), Ok(StopOutcome::Stopped));
+    assert!(matches!(&*second.lock().unwrap(), Some(Err(message)) if message.contains("already being stopped")));
+    assert_eq!(b.host.stopped(), vec![pid]);
 }

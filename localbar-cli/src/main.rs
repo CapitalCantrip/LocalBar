@@ -5,7 +5,7 @@ mod instance_lookup;
 mod status_table;
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -16,6 +16,7 @@ use localbar_core::host::{exec_path, OsProcessHost};
 use localbar_core::manager::{InstanceManager, InstanceSnapshot, ManagerParts, StartOutcome, StopOutcome, SystemClock};
 use localbar_core::persistence::{default_data_dir, ReadOnlyPersistence, STATE_FILE_NAME};
 use localbar_core::registry::InstanceRegistry;
+use localbar_core::types::ServerType;
 
 const LOADING_LIMIT: &str =
     "While it loads, `localbar status` shows it as Stopped and `localbar stop` can't reach it; don't start it again.";
@@ -59,7 +60,7 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<String, String> {
-    let data_dir = cli.data_dir.or_else(default_data_dir).ok_or("couldn't find your data folder; use --data-dir")?;
+    let data_dir = data_folder(cli.data_dir)?;
     let manager = open_manager(data_dir)?;
     match cli.command {
         Command::Start { instance } => start(&manager, &instance),
@@ -71,13 +72,26 @@ fn run(cli: Cli) -> Result<String, String> {
     }
 }
 
-fn open_manager(data_dir: PathBuf) -> Result<InstanceManager, String> {
+fn data_folder(chosen: Option<PathBuf>) -> Result<PathBuf, String> {
+    match chosen {
+        Some(folder) if !folder.is_dir() => Err(format!("there is no folder at {}", folder.display())),
+        Some(folder) => Ok(folder),
+        None => default_data_dir().ok_or("couldn't find your data folder; use --data-dir".to_string()),
+    }
+}
+
+fn open_registry(data_dir: &Path) -> Result<InstanceRegistry, String> {
     let mut registry = InstanceRegistry::new(Box::new(ReadOnlyPersistence::new(data_dir.join(STATE_FILE_NAME))));
     registry.load()?;
     registry.load_model_memory()?;
     registry.load_profiles()?;
     registry.load_discovery_config()?;
     registry.load_app_settings()?;
+    Ok(registry)
+}
+
+fn open_manager(data_dir: PathBuf) -> Result<InstanceManager, String> {
+    let registry = open_registry(&data_dir)?;
     Ok(InstanceManager::new(ManagerParts {
         registry,
         host: Arc::new(OsProcessHost),
@@ -113,9 +127,34 @@ fn stop(manager: &InstanceManager, wanted: &str) -> Result<String, String> {
     let instance = find(manager, wanted)?;
     Ok(match manager.stop(instance.id)? {
         StopOutcome::Stopped => format!("Stopped \"{}\".", instance.name),
+        StopOutcome::NotRunning if instance.server_type == ServerType::External => {
+            format!("Nothing to stop: \"{}\" isn't running.", instance.name)
+        }
         StopOutcome::NotRunning => format!(
             "Nothing to stop: no server for \"{}\" is listening on port {}. If you just started it, it may still be loading; try again once `localbar status` shows Running.",
             instance.name, instance.port
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use localbar_core::types::ServerInstanceConfig;
+
+    use super::*;
+
+    #[test]
+    fn the_command_line_cannot_save_to_the_state_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = open_registry(dir.path()).unwrap();
+        registry.add_instance(ServerInstanceConfig::new("Work", ServerType::MlxLm, 8080, "mlx_lm.server"));
+        assert!(registry.save().is_err());
+        assert!(!dir.path().join(STATE_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn a_mistyped_data_folder_is_an_error_that_names_it() {
+        let missing = tempfile::tempdir().unwrap().path().join("typo");
+        assert!(data_folder(Some(missing)).unwrap_err().contains("typo"));
+    }
 }

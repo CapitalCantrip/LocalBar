@@ -4,6 +4,7 @@ use uuid::Uuid;
 
 use crate::driver::{HealthStatus, LaunchPlan, ServerDriver};
 use crate::effective_params::effective_params;
+use crate::net::port_is_open;
 use crate::registry::InstanceRegistry;
 use crate::types::{InstanceError, InstanceErrorKind, InstancePhase, ModelRef, ServerType};
 
@@ -54,6 +55,21 @@ pub fn displayed_pid(spawned: Option<u32>, adopted: Option<u32>, listener: Optio
         return Some(InstancePid { pid, adopted: true });
     }
     spawned.map(|child_pid| InstancePid { pid: listener.unwrap_or(child_pid), adopted: false })
+}
+
+pub fn start(
+    reg: &mut InstanceRegistry,
+    id: Uuid,
+    driver: &dyn ServerDriver,
+    listener: Option<Listener>,
+) -> (Option<LaunchPlan>, Vec<LifecycleEvent>) {
+    let Some(config) = reg.get_config(id).cloned() else { return (None, vec![]) };
+    let Some(mut events) = begin_start(reg, id) else { return (None, vec![]) };
+    let health = driver.health_check(&config);
+    let port_open = health == HealthStatus::Healthy || port_is_open(&config.host, config.port);
+    let (plan, rest) = finish_start(reg, id, driver, &StartProbe { health, port_open, listener });
+    events.extend(rest);
+    (plan, events)
 }
 
 pub fn begin_start(reg: &mut InstanceRegistry, id: Uuid) -> Option<Vec<LifecycleEvent>> {
@@ -481,26 +497,10 @@ mod tests {
 
     use super::{
         adopt, adopt_health_warning, effective_params, adopted_poll_continues, displayed_pid, finish_warm_load, poll_adopted,
-        poll_once, reconnect_notice, begin_start, finish_start, stop, stop_outcome, switch_model, InstancePid, LifecycleEvent, Listener, PollContext,
+        poll_once, reconnect_notice, finish_start, start, stop, stop_outcome, switch_model, InstancePid, LifecycleEvent, Listener, PollContext,
         PollOutcome, StartProbe, StopKill, SwitchPlan,
     };
-    use crate::driver::{HealthStatus, LaunchPlan, ServerDriver};
-    use crate::net::port_is_open;
-
-    fn start(
-        reg: &mut InstanceRegistry,
-        id: Uuid,
-        driver: &dyn ServerDriver,
-        listener: Option<Listener>,
-    ) -> (Option<LaunchPlan>, Vec<LifecycleEvent>) {
-        let Some(mut events) = begin_start(reg, id) else { return (None, vec![]) };
-        let config = reg.get_config(id).unwrap().clone();
-        let health = driver.health_check(&config);
-        let port_open = health == HealthStatus::Healthy || port_is_open(&config.host, config.port);
-        let (plan, rest) = finish_start(reg, id, driver, &StartProbe { health, port_open, listener });
-        events.extend(rest);
-        (plan, events)
-    }
+    use crate::driver::HealthStatus;
 
     fn make_registry() -> InstanceRegistry {
         InstanceRegistry::new(Box::new(InMemoryPersistence::default()))
@@ -534,6 +534,19 @@ mod tests {
         let mut cfg = ServerInstanceConfig::new("a", ServerType::Ollama, port, "/usr/bin/ollama");
         cfg.host = "127.0.0.1".into();
         (reg.add_instance(cfg), socket)
+    }
+
+    #[test]
+    fn a_start_that_was_stopped_while_probing_does_not_go_ahead() {
+        let mut reg = make_registry();
+        let config = ServerInstanceConfig::new("Work", ServerType::Ollama, free_port(), "/usr/bin/ollama");
+        let id = config.id;
+        reg.add_instance(config);
+        let driver = MockDriver::new_unhealthy(ServerType::Ollama);
+        let probe = StartProbe { health: HealthStatus::Unreachable, port_open: false, listener: None };
+        let (plan, events) = finish_start(&mut reg, id, &driver, &probe);
+        assert!(plan.is_none() && events.is_empty());
+        assert_eq!(reg.get_phase(id), Some(&InstancePhase::Stopped));
     }
 
     #[test]

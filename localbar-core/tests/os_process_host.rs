@@ -82,3 +82,15 @@ fn process_zero_and_init_are_never_signalled() {
     assert!(OsProcessHost.stop(0, SHORT_GRACE).is_err());
     assert!(OsProcessHost.stop(1, SHORT_GRACE).is_err());
 }
+
+#[test]
+fn a_log_file_that_is_a_link_is_refused_and_its_target_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = shell("echo overwritten", dir.path());
+    let target = dir.path().join("state.json");
+    std::fs::write(&target, "precious").unwrap();
+    std::fs::create_dir_all(spec.log_file.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&target, &spec.log_file).unwrap();
+    assert!(matches!(OsProcessHost.spawn_detached(&spec), Err(SpawnError::Failed(_))));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "precious");
+}

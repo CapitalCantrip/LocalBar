@@ -226,9 +226,20 @@ struct FakeProcesses {
     unstoppable: bool,
 }
 
+type Interruption = Mutex<Option<Box<dyn FnOnce() + Send>>>;
+
 #[derive(Default)]
 pub struct FakeProcessHost {
     processes: Mutex<FakeProcesses>,
+    during_spawn: Interruption,
+    during_stop: Interruption,
+}
+
+fn interrupt(interruption: &Interruption) {
+    let action = interruption.lock().unwrap().take();
+    if let Some(action) = action {
+        action();
+    }
 }
 
 impl FakeProcessHost {
@@ -246,6 +257,14 @@ impl FakeProcessHost {
 
     pub fn fail_next_spawn(&self, error: SpawnError) {
         self.processes.lock().unwrap().next_spawn_error = Some(error);
+    }
+
+    pub fn during_next_spawn(&self, action: impl FnOnce() + Send + 'static) {
+        *self.during_spawn.lock().unwrap() = Some(Box::new(action));
+    }
+
+    pub fn during_next_stop(&self, action: impl FnOnce() + Send + 'static) {
+        *self.during_stop.lock().unwrap() = Some(Box::new(action));
     }
 
     pub fn make_unstoppable(&self) {
@@ -276,6 +295,7 @@ impl FakeProcesses {
 
 impl ProcessHost for FakeProcessHost {
     fn spawn_detached(&self, spec: &SpawnSpec) -> Result<u32, SpawnError> {
+        interrupt(&self.during_spawn);
         let mut processes = self.processes.lock().unwrap();
         if let Some(error) = processes.next_spawn_error.take() {
             return Err(error);
@@ -302,6 +322,7 @@ impl ProcessHost for FakeProcessHost {
     }
 
     fn stop(&self, pid: u32, _grace: Duration) -> Result<(), String> {
+        interrupt(&self.during_stop);
         let mut processes = self.processes.lock().unwrap();
         processes.stopped.push(pid);
         if processes.unstoppable {

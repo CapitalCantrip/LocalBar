@@ -28,7 +28,7 @@ The merged list is de-duplicated, keeping the first occurrence. A configured val
 
 **Not found → a dedicated error.** `InstanceErrorKind::ExecutableNotFound` (DTO `executableNotFound`) carries the message ``Couldn't find `uvx`. Looked in: …`` listing every folder searched (or just the configured path when it contains `/`). The popover row and the Settings detail panel show a **Choose…** button for this error, which opens a file picker and stores the chosen path as the instance's executable. The buttons sit in their own flex group (`MissingExecutableActions`) with the **Install…** action added in [D17](D17-mlx-launcher-detection-and-install.md).
 
-Following D12, the decisions — marker script and parsing, fish handling, shell choice, fallback list, merge order, slash rule and the not-found outcome — are pure functions in `localbar-core/src/executable.rs`. Running the shell, the timeout and stat-ing files live in `localbar-tauri/src/exec_path.rs`; the Ollama driver receives that resolver as an injected `CommandResolver`.
+Following D12, the decisions — marker script and parsing, fish handling, shell choice, fallback list, merge order, slash rule and the not-found outcome — are pure functions in `localbar-core/src/executable.rs`. Running the shell, the timeout and stat-ing files live in `localbar-core/src/host/exec_path.rs`; the Ollama driver receives that resolver as an injected `CommandResolver`.
 
 ## Consequences
 

@@ -576,22 +576,6 @@ fn find_listener(port: u16) -> Option<lifecycle::Listener> {
     Some(lifecycle::Listener { pid, command_line })
 }
 
-fn start_holding_the_registry(
-    reg: &mut InstanceRegistry,
-    id: Uuid,
-    driver: &dyn ServerDriver,
-    listener: Option<lifecycle::Listener>,
-) -> (Option<localbar_core::driver::LaunchPlan>, Vec<LifecycleEvent>) {
-    let Some(config) = reg.get_config(id).cloned() else { return (None, vec![]) };
-    let Some(mut events) = lifecycle::begin_start(reg, id) else { return (None, vec![]) };
-    let health = driver.health_check(&config);
-    let port_open = health == HealthStatus::Healthy || port_is_open(&config.host, config.port);
-    let probe = lifecycle::StartProbe { health, port_open, listener };
-    let (plan, rest) = lifecycle::finish_start(reg, id, driver, &probe);
-    events.extend(rest);
-    (plan, events)
-}
-
 fn launch_instance(app: AppHandle, id: Uuid) {
     let Some(config) = clone_config(&app, id) else { return };
     let discovery = discovery_config(&app);
@@ -601,7 +585,7 @@ fn launch_instance(app: AppHandle, id: Uuid) {
     let (plan, events) = {
         let state = app.state::<AppState>();
         let mut reg = state.registry.lock().unwrap();
-        start_holding_the_registry(&mut reg, id, &*driver, listener)
+        lifecycle::start(&mut reg, id, &*driver, listener)
     };
     emit_lifecycle_events(&app, events);
 
