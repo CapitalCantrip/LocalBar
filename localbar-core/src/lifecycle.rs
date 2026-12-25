@@ -289,7 +289,7 @@ pub fn adopt(reg: &mut InstanceRegistry, id: Uuid) -> Vec<LifecycleEvent> {
     phase_events(reg, id, InstancePhase::Running)
 }
 
-pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub fn poll_once(
     reg: &mut InstanceRegistry,
@@ -323,8 +323,8 @@ pub fn poll_once(
     if since_phase_entered >= STARTUP_TIMEOUT {
         return done_with_error(
             reg, id, &ctx,
-            InstanceErrorKind::HealthCheckFailed, "startup timed out after 30 s",
-            InstanceErrorKind::HealthCheckFailed, "model switch timed out after 30 s",
+            InstanceErrorKind::HealthCheckFailed, &timeout_message("startup"),
+            InstanceErrorKind::HealthCheckFailed, &timeout_message("model switch"),
         );
     }
 
@@ -417,8 +417,11 @@ fn noted_phase(server: NotedServer) -> InstancePhase {
     if server.since_launch < STARTUP_TIMEOUT {
         return InstancePhase::Starting;
     }
-    let message = format!("startup timed out after {} s", STARTUP_TIMEOUT.as_secs());
-    error_phase(InstanceErrorKind::HealthCheckFailed, &message)
+    error_phase(InstanceErrorKind::HealthCheckFailed, &timeout_message("startup"))
+}
+
+fn timeout_message(timed_out: &str) -> String {
+    format!("{timed_out} timed out after {} s", STARTUP_TIMEOUT.as_secs())
 }
 
 pub fn observe_exited_server(reg: &mut InstanceRegistry, id: Uuid) -> Vec<LifecycleEvent> {
@@ -590,14 +593,14 @@ mod tests {
     use crate::registry::InstanceRegistry;
     use crate::testing::MockDriver;
     use crate::types::{
-        CanonicalParam, InstancePhase, ModelMemory, ModelMemoryKey, NamedProfile, ParamValue, ParamValues, ServerInstanceConfig, ServerType,
+        CanonicalParam, InstanceErrorKind, InstancePhase, ModelMemory, ModelMemoryKey, NamedProfile, ParamValue, ParamValues, ServerInstanceConfig, ServerType,
     };
     use uuid::Uuid;
 
     use super::{
         adopt, adopt_health_warning, effective_params, adopted_poll_continues, displayed_pid, finish_warm_load, poll_adopted,
         poll_once, reconnect_notice, finish_start, start, stop, stop_outcome, switch_model, InstancePid, LifecycleEvent, Listener, PollContext,
-        PollOutcome, StartProbe, StopKill, SwitchPlan,
+        PollOutcome, StartProbe, StopKill, SwitchPlan, STARTUP_TIMEOUT,
     };
     use crate::driver::HealthStatus;
 
@@ -1039,6 +1042,53 @@ mod tests {
         ));
     }
 
+    fn poll_unanswered(phase: InstancePhase, since: Duration, ctx: PollContext) -> (PollOutcome, InstancePhase) {
+        let mut reg = make_registry();
+        let id = reg.add_instance(ollama_config("a"));
+        reg.set_phase(id, phase).unwrap();
+        reg.record_start_time(id);
+        let driver = MockDriver::new(ServerType::Ollama);
+        let (outcome, _) = poll_once(&mut reg, id, &driver, false, true, since, ctx);
+        (outcome, reg.get_phase(id).unwrap().clone())
+    }
+
+    #[test]
+    fn a_server_not_yet_healthy_119_s_after_its_start_is_still_starting() {
+        let polled = poll_unanswered(InstancePhase::Starting, Duration::from_secs(119), PollContext::Startup);
+        assert_eq!(polled, (PollOutcome::Continue, InstancePhase::Starting));
+    }
+
+    #[test]
+    fn a_server_not_healthy_120_s_after_its_start_has_failed_its_health_check() {
+        let (outcome, phase) = poll_unanswered(InstancePhase::Starting, Duration::from_secs(120), PollContext::Startup);
+        assert_eq!(outcome, PollOutcome::Done);
+        assert!(matches!(&phase, InstancePhase::Error(e) if e.kind == InstanceErrorKind::HealthCheckFailed), "{phase:?}");
+    }
+
+    #[test]
+    fn a_model_switch_is_still_switching_until_the_startup_timeout_and_then_has_failed_its_health_check() {
+        let switch = || PollContext::ModelSwitch { old_key: Some("old-model".into()) };
+        let just_before = STARTUP_TIMEOUT - Duration::from_secs(1);
+        let polled = poll_unanswered(InstancePhase::SwitchingModel, just_before, switch());
+        assert_eq!(polled, (PollOutcome::Continue, InstancePhase::SwitchingModel));
+        let (outcome, phase) = poll_unanswered(InstancePhase::SwitchingModel, STARTUP_TIMEOUT, switch());
+        assert_eq!(outcome, PollOutcome::Done);
+        assert!(matches!(&phase, InstancePhase::Error(e) if e.kind == InstanceErrorKind::HealthCheckFailed), "{phase:?}");
+    }
+
+    #[test]
+    fn both_timeout_messages_name_the_startup_timeout() {
+        let message_after_the_timeout = |phase, ctx| match poll_unanswered(phase, STARTUP_TIMEOUT, ctx).1 {
+            InstancePhase::Error(e) => e.message,
+            other => panic!("expected an error, got {other:?}"),
+        };
+        let started = message_after_the_timeout(InstancePhase::Starting, PollContext::Startup);
+        let switched = message_after_the_timeout(InstancePhase::SwitchingModel, PollContext::ModelSwitch { old_key: None });
+        let seconds = STARTUP_TIMEOUT.as_secs();
+        assert_eq!(started, format!("startup timed out after {seconds} s"));
+        assert_eq!(switched, format!("model switch timed out after {seconds} s"));
+    }
+
     #[test]
     fn poll_once_done_on_timeout() {
         let mut reg = make_registry();
@@ -1049,7 +1099,7 @@ mod tests {
 
         let (outcome, events) = poll_once(
             &mut reg, id, &driver,
-            false, true, Duration::from_secs(30), PollContext::Startup,
+            false, true, STARTUP_TIMEOUT, PollContext::Startup,
         );
         assert_eq!(outcome, PollOutcome::Done);
         assert!(matches!(
@@ -1071,7 +1121,7 @@ mod tests {
         let old_key = Some("old-model".to_string());
         let (outcome, _) = poll_once(
             &mut reg, id, &driver,
-            false, true, Duration::from_secs(30),
+            false, true, STARTUP_TIMEOUT,
             PollContext::ModelSwitch { old_key: old_key.clone() },
         );
         assert_eq!(outcome, PollOutcome::Done);
