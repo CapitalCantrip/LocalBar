@@ -590,9 +590,10 @@ impl InstanceManager {
 
     fn stop_before_removal(&self, subject: &Subject, held: &HeldPorts) -> Removal {
         let ServerInstanceConfig { id, ref name, port, .. } = subject.config;
+        let nothing_listens = self.sight(subject).is_ok_and(|seen| lifecycle::nothing_of_its_own_listens(&seen));
         let stopped = self.lock().registry.get_phase(id) == Some(&InstancePhase::Stopped);
         let noted_port = match self.live_note(subject) {
-            Ok(None) if stopped => return Removal::Removed,
+            Ok(None) if stopped && nothing_listens => return Removal::Removed,
             Ok(live) => live.map(|(note, _)| note.port),
             Err(_) => None,
         };

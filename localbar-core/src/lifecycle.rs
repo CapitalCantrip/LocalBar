@@ -425,7 +425,7 @@ fn phase_seen(reg: &InstanceRegistry, id: Uuid, driver: &dyn ServerDriver, seen:
     }
 }
 
-fn nothing_of_its_own_listens(seen: &Sighting) -> bool {
+pub(crate) fn nothing_of_its_own_listens(seen: &Sighting) -> bool {
     !seen.port.port_open || matches!(seen.owner, ListenerOwner::AnotherInstance(_))
 }
 

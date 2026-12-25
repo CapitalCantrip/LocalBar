@@ -2,6 +2,8 @@ use super::launch_notes::{in_background, FINISH_WAIT, LONG_ENOUGH_TO_FINISH_IF_N
 use super::refresh::{pair, two_mlx_servers, OLLAMA_PORT, SHARED_PORT_MESSAGE};
 use super::*;
 
+const PID_NOBODY_CAN_LOOK_UP: u32 = 999_999;
+
 impl Bench {
     fn manages(&self, id: Uuid) -> bool {
         self.manager.snapshot().iter().any(|s| s.id == id)
@@ -164,4 +166,13 @@ fn a_removal_waits_for_a_start_or_stop_that_holds_the_port() {
     assert!(b.manages(id));
     drop(held);
     assert_eq!(removed.recv_timeout(FINISH_WAIT), Ok(Ok(Removal::Removed)));
+}
+
+#[test]
+fn a_removal_that_cannot_tell_whose_server_is_on_the_port_says_one_is_still_running() {
+    let (b, id) = one_server();
+    b.host.listen(PID_NOBODY_CAN_LOOK_UP, PORT);
+    let left = b.removed_with_server_left(id);
+    assert_eq!((left.name.as_str(), left.port), ("Work", PORT));
+    assert!(b.signalled_nothing());
 }
