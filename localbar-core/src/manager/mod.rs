@@ -130,10 +130,6 @@ pub fn log_file(data_dir: &Path, id: Uuid) -> PathBuf {
     log_file_in(&data_dir.join(LOG_FOLDER), id)
 }
 
-pub fn port_lock_file(data_dir: &Path, port: u16) -> PathBuf {
-    port_lock::lock_path(&data_dir.join(LOCK_FOLDER), port)
-}
-
 fn log_file_in(folder: &Path, id: Uuid) -> PathBuf {
     folder.join(id.to_string()).with_extension(LOG_EXTENSION)
 }

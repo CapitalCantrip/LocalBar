@@ -1,7 +1,6 @@
 #![cfg(unix)]
 
-use std::fs::File;
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -10,13 +9,14 @@ use std::time::{Duration, Instant};
 use localbar_core::driver::ServerDriver;
 use localbar_core::drivers::mlx_lm::MLXLMDriver;
 use localbar_core::host::{exec_path, OsProcessHost, ProcessHost};
-use localbar_core::manager::{log_file, port_lock_file};
+use localbar_core::manager::log_file;
 use localbar_core::persistence::{FilePersistence, Persistence, STATE_FILE_NAME};
 use localbar_core::types::{ServerInstanceConfig, ServerType};
 
 const SHELL_WITHOUT_A_PATH: &str = "/usr/bin/false";
 const FAKE_SERVER_SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_mlx_server.rs");
 const RUNNING_WAIT: Duration = Duration::from_secs(20);
+const COMMAND_WAIT: Duration = Duration::from_secs(60);
 const STILL_LOADING_MS: &str = "120000";
 const SIMULTANEOUS_STARTS: usize = 4;
 const ROUNDS: usize = 8;
@@ -144,7 +144,12 @@ impl Bench {
     }
 
     fn localbar(&self, args: &[&str]) -> Output {
-        self.begin(args).wait_with_output().unwrap()
+        let mut command = self.begin(args);
+        if !eventually_within(COMMAND_WAIT, || command.try_wait().unwrap().is_some()) {
+            command.kill().unwrap();
+            panic!("{args:?} never finished");
+        }
+        command.wait_with_output().unwrap()
     }
 
     fn all_at_once(&self, commands: &[&[&str]]) -> Vec<Output> {
@@ -152,8 +157,17 @@ impl Bench {
         running.into_iter().map(|child| child.wait_with_output().unwrap()).collect()
     }
 
-    fn port_is_locked(&self) -> bool {
-        File::open(port_lock_file(self.folder.path(), self.config.port)).is_ok_and(|file| file.try_lock().is_err())
+    fn begin_a_start_that_gets_stuck_holding_its_port(&self) -> (Child, (TcpListener, TcpStream)) {
+        let listener = TcpListener::bind(("127.0.0.1", self.config.port)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut start = self.begin(&["start", "Fake"]);
+        let mut connection = None;
+        let connected = eventually(|| {
+            connection = listener.accept().ok();
+            connection.is_some()
+        });
+        assert!(connected && start.try_wait().unwrap().is_none());
+        (start, (listener, connection.unwrap().0))
     }
 
     fn succeeds(&self, args: &[&str]) -> String {
@@ -179,8 +193,12 @@ impl Bench {
     }
 }
 
-fn eventually(condition: impl Fn() -> bool) -> bool {
-    let deadline = Instant::now() + RUNNING_WAIT;
+fn eventually(condition: impl FnMut() -> bool) -> bool {
+    eventually_within(RUNNING_WAIT, condition)
+}
+
+fn eventually_within(wait: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + wait;
     while !condition() {
         if Instant::now() > deadline {
             return false;
@@ -280,25 +298,28 @@ fn the_started_server_does_not_hold_the_port_lock() {
     let bench = Bench::loading_for(STILL_LOADING_MS);
     bench.succeeds(&["start", "Fake"]);
     assert!(eventually(|| bench.launches() == 1));
-    assert!(!bench.port_is_locked());
+    assert!(bench.succeeds(&["stop", "Fake"]).contains("Stopped"));
 }
 
 #[test]
-fn a_start_that_is_killed_releases_its_port_and_never_held_up_other_ports() {
+fn a_start_that_is_killed_releases_its_port() {
     let bench = Bench::new();
-    bench.add_instance("Elsewhere", free_port());
-    let never_answers = TcpListener::bind(("127.0.0.1", bench.config.port)).unwrap();
-    let mut stuck = bench.begin(&["start", "Fake"]);
-    assert!(eventually(|| bench.port_is_locked()));
-    bench.succeeds(&["start", "Elsewhere"]);
-    assert!(bench.port_is_locked());
-    assert!(stuck.try_wait().unwrap().is_none());
-
+    let (mut stuck, never_answers) = bench.begin_a_start_that_gets_stuck_holding_its_port();
     stuck.kill().unwrap();
     stuck.wait().unwrap();
-    assert!(!bench.port_is_locked());
     drop(never_answers);
     assert!(bench.succeeds(&["start", "Fake"]).contains("Launched"));
+}
+
+#[test]
+fn starts_on_different_ports_do_not_wait_for_each_other() {
+    let bench = Bench::new();
+    bench.add_instance("Elsewhere", free_port());
+    let (mut stuck, _never_answers) = bench.begin_a_start_that_gets_stuck_holding_its_port();
+    assert!(bench.succeeds(&["start", "Elsewhere"]).contains("Launched"));
+    assert!(stuck.try_wait().unwrap().is_none());
+    stuck.kill().unwrap();
+    stuck.wait().unwrap();
 }
 
 #[test]

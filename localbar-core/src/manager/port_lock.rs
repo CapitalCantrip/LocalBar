@@ -22,7 +22,7 @@ impl HeldPorts {
     }
 }
 
-pub fn lock_path(folder: &Path, port: u16) -> PathBuf {
+fn lock_path(folder: &Path, port: u16) -> PathBuf {
     folder.join(port.to_string()).with_extension(LOCK_EXTENSION)
 }
 
