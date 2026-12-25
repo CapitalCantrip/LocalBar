@@ -111,6 +111,7 @@ pub struct InstanceSnapshot {
     pub server_type: ServerType,
     pub host: String,
     pub port: u16,
+    pub server_port: Option<u16>,
     pub phase: InstancePhase,
     pub pid: Option<u32>,
 }
@@ -120,6 +121,7 @@ struct Activity {
     changes: u64,
     under_way: u32,
     last_note: Option<LaunchNote>,
+    server_port: Option<u16>,
 }
 
 struct State {
@@ -363,6 +365,7 @@ impl InstanceManager {
             self.notes.delete(config.id, held)?;
         }
         self.remember_note(config.id, None);
+        self.lock().activity.entry(config.id).or_default().server_port = None;
         Ok(())
     }
 
@@ -402,8 +405,7 @@ impl InstanceManager {
 
     fn sight(&self, subject: &Subject) -> Result<Sighting, String> {
         let note = self.look_at_note(subject)?;
-        let noted_port = if let NoteSeen::Live(server) = &note { Some(server.port) } else { None };
-        let number = noted_port.unwrap_or(subject.config.port);
+        let number = note.server_port().unwrap_or(subject.config.port);
         let (port, owner) = self.look_at_port(subject, number)?;
         let note_changed_elsewhere = subject.activity.last_note != subject.note;
         let shared_port = self.shared_port(subject.config.id);
@@ -519,6 +521,7 @@ impl InstanceManager {
         let events = {
             let mut state = self.lock();
             lifecycle::accept_new_evidence(&mut state.registry, id);
+            state.activity.entry(id).or_default().server_port = seen.note.server_port();
             lifecycle::observe(&mut state.registry, id, &*subject.driver, &seen)
         };
         self.emit(events);
@@ -619,6 +622,7 @@ impl InstanceManager {
         let mut state = self.lock();
         state.registry.record_launch(id, pid);
         state.registry.set_adopted_pid(id, pid);
+        state.activity.entry(id).or_default().server_port = Some(config.port);
         Ok(StartOutcome::Launched { pid, log_file })
     }
 
@@ -837,6 +841,7 @@ impl InstanceManager {
         let events = lifecycle::observe(&mut state.registry, id, &*subject.driver, seen);
         let activity = state.activity.entry(id).or_default();
         activity.last_note = subject.note.clone();
+        activity.server_port = seen.note.server_port();
         activity.changes += u64::from(!events.is_empty());
         events
     }
@@ -896,6 +901,7 @@ fn snapshot_of(state: &State, config: &ServerInstanceConfig) -> InstanceSnapshot
         server_type: config.server_type,
         host: config.host.clone(),
         port: config.port,
+        server_port: state.activity.get(&config.id).and_then(|activity| activity.server_port),
         phase,
         pid,
     }

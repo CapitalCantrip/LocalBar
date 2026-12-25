@@ -366,6 +366,12 @@ pub enum NoteSeen {
     Live(NotedServer),
 }
 
+impl NoteSeen {
+    pub fn server_port(&self) -> Option<u16> {
+        if let Self::Live(server) = self { Some(server.port) } else { None }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListenerOwner {
     ThisInstance,

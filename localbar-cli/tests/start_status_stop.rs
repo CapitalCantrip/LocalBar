@@ -318,12 +318,16 @@ fn a_running_server_is_still_found_and_stopped_after_its_instance_moved_to_anoth
     let mut bench = Bench::new();
     bench.succeeds(&["start", "Fake"]);
     bench.status_until("Running");
+    let port_in_use = bench.config.port;
     bench.config.port = free_port();
     bench.save(std::slice::from_ref(&bench.config));
-    assert!(bench.succeeds(&["status"]).contains("Running"));
+    let status = bench.succeeds(&["status"]);
+    assert!(status.contains(&format!("{port_in_use}  Running")), "{status}");
+    assert!(!status.contains(&bench.config.port.to_string()), "{status}");
     assert!(bench.succeeds(&["start", "Fake"]).contains("already running"));
     assert!(bench.succeeds(&["stop", "Fake"]).contains("Stopped"));
     assert!(processes_naming(bench.folder.path()).is_empty());
+    assert!(bench.succeeds(&["status"]).contains(&format!("{}  Stopped", bench.config.port)));
 }
 
 #[test]
