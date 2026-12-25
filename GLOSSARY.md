@@ -24,6 +24,9 @@ _Avoid_: adapter, plugin, integration
 **External driver**: A Driver that connects to a server process started outside LocalBar. The server exposes an OpenAI-compatible API; LocalBar provides configuration UI and status tracking but does not own the process.
 _Avoid_: generic driver, pass-through driver
 
+**Launch note**: A small file recording which instance a running server was started for, and its process. The app and the command line both write and read it, and check it against the live process before relying on it. It is deleted when the server stops.
+_Avoid_: PID file, lock file, starting note
+
 ### Models
 
 **Model**: A specific weights file or tag loadable by an instance. Identified by a key (driver-specific — HuggingFace repo path for mlx-lm, tag name for Ollama).

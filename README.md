@@ -185,7 +185,7 @@ localbar/
 | D17 | mlx-lm launcher detection and the Install offer |
 | D18 | Version shown in the app; daily, opt-out check for new GitHub releases (notify only) |
 | D19 | Instance params stay per instance; one rule computes the effective params every consumer uses |
-| D20 | Servers always run detached and LocalBar re-finds them by port; the module map (`host`, `manager`, CLI). Supersedes D3 (its addenda excepted) and part of D12 |
+| D20 | Servers always run detached and LocalBar re-finds them by port and launch note; the module map (`host`, `manager`, CLI). Supersedes D3 (its addenda excepted) and part of D12 |
 | D-G | Tauri rewrite — Rust core + React frontend, replaces the Swift prototype |
 | D-H | No in-app chat panel — LocalBar is a control plane, not a frontend |
 | D-I | Windows: CLI binary first, GUI later |

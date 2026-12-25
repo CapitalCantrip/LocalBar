@@ -1,6 +1,6 @@
 # ADR D20 — Servers run detached and LocalBar re-finds them; the module map
 
-**Status:** Accepted
+**Status:** Accepted; amended by its [2026-12-25 addendum](#addendum-2026-12-25-sharing-servers-between-the-command-line-and-the-app), which persists a launch note per started server
 **Date:** 2026-12-21
 **Deciders:** Jay
 **Supersedes:** D3, except its addenda (the quit ones hold until T6, the restore ones stand), and the parts of D12 that leave sequencing and process I/O in the Tauri layer and allow blocking network probes inside `lifecycle.rs`.
@@ -100,3 +100,50 @@ localbar-tauri/        commands forward to the manager; relays events; tray and 
 **Detach and write PID files.** Faster than probing a port, but a PID file goes stale after a reboot or a crash and then names an unrelated process. Rejected: recognising the process on the port is already built, and D20 re-checks it at every use.
 
 **Let each server type choose whether it detaches.** Rejected: two lifecycles to test and to explain, for no user benefit.
+
+## Addendum (2026-12-25): sharing servers between the command line and the app
+
+This settles the three questions *Consequences* left open for S1a, and how the polls run. The spec for S1a is the issue linked from #115.
+
+### `state.json`: the command line only reads it
+
+- `localbar-cli` offers `start`, `stop` and `status`, and never writes `state.json`. Its manager gets a `Persistence` that refuses writes, because some start paths save today (startup metrics, a corrected model). With one writer, neither face can undo the other's change. Editing instances from the command line needs its own decision first.
+- Every save writes a temporary file in the same folder and renames it over `state.json`, so a crash mid-save leaves the old file or the new one, never half of one.
+- **Known gap.** The command line cannot clear `was_running_when_quit`. A server kept running at quit and then stopped from the command line may start again when the app next opens. T5 settles that.
+
+### Launch notes: one start, one server
+
+- Starting a server writes a **launch note**: instance id, port, PID (also the process group id), and the process's start time. Notes are files in LocalBar's data folder, apart from `state.json`, and both faces write them.
+- This amends "No PID is persisted" and the in-memory record in *LocalBar re-finds servers*, and narrows the PID-file alternative rejected above. The objection there was a stale PID naming an unrelated process, so a note is a hint that is checked at every use: the process must be alive, have the noted start time, and pass `recognises_process`. A note that fails is deleted and nothing is signalled. The port is still how a server without a note is found.
+- The note is kept until the server stops, not only while it loads. Without it, two instances on one port could not be told apart, and LocalBar could not stop a server it had started itself.
+- A listener belongs to the noted instance when it is in the noted process group, not only when the PIDs match, because launchers such as `uvx` serve from a child process. Stop signals the whole group for any server with a valid note, whichever LocalBar process started it.
+- Start and stop hold a lock on the instance's port, shared by all LocalBar processes. Start holds it from the check until the note is written; stop holds it until the port is free. The lock is per port rather than per instance because two instances can share a port. The operating system releases it if the holder crashes.
+- If the note cannot be written, the start stops the new server and fails.
+- Starting an instance that is already starting or running succeeds and says so. This holds past the startup timeout: a live noted process is never started a second time.
+
+### Noticing servers started or stopped elsewhere
+
+- The manager has one `refresh`, which works out each instance's phase from its note and its port. It replaces the start poll and the adopted poll. The model switch poll stays until T4.
+- The manager starts no timers or threads. It says how long to wait before the next refresh, and the caller waits. The clock is injected, so tests do not sleep.
+- The wait is 500 ms while an instance is Starting, 5 seconds while a LocalBar window is visible, and 60 seconds otherwise, which keeps the menu bar icon at most about a minute behind. The app also refreshes when the tray popover opens, when the Settings window gains focus, and before Start, Stop and Quit. The command line refreshes once per command.
+- A valid note with nothing listening shows as Starting, then as `Error(HealthCheckFailed)` once the startup timeout has passed since the noted start. Stop works in both, and the instance becomes Running if the server answers later.
+
+### A shared port with no launch note
+
+- A recognised server without a note is matched to an instance only if exactly one non-External instance of its server type uses the port. If several do, none is marked, and Start and Stop on each of them signal nothing and report:
+
+  > **Port 11434 is taken**
+  > An Ollama server is already running on this port, but "Work" and "Personal" both use it, so LocalBar can't tell which one it belongs to. Stop that server where you started it, or give each instance its own port.
+
+- If a launch note shows which instance holds the port, the conflict names that instance instead.
+
+### Quit, to be built in T6
+
+- Quit stops only servers this app session started. Servers from the command line or an earlier session keep running. This is today's rule (D3's #61 addendum) and stays the default.
+- T6 replaces `keep_servers_running_on_quit` with one setting, **When I quit LocalBar**: leave all servers running; stop only servers this app session started (default); or stop every server LocalBar shows as running. One setting, because two switches could contradict each other. An existing "keep running" choice carries over to the first option.
+- When servers would be left running, quit asks first, names them, and offers **Stop them too**, **Leave running** and "Don't ask again". A notification was rejected: it needs permission and arrives too late to change the outcome.
+- External instances are never stopped under any choice.
+
+### Module map
+
+No module is added. Launch notes and the port lock live inside `manager`. `ProcessHost` also reports a process's group and start time. The data folder is resolved by one function in core, so the command line and the app open the same one.
