@@ -1,5 +1,6 @@
 mod launch_notes;
 mod refresh;
+mod stop;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

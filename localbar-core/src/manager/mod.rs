@@ -220,9 +220,13 @@ impl InstanceManager {
 
     fn subject(&self, id: Uuid) -> Result<Subject, String> {
         let mut subject = self.unread_subject(id)?;
-        subject.note = self.notes.read(id);
-        subject.neighbours.iter_mut().for_each(|n| n.note = self.notes.read(n.config.id));
+        subject.note = self.note_of(&subject.config);
+        subject.neighbours.iter_mut().for_each(|n| n.note = self.note_of(&n.config));
         Ok(subject)
+    }
+
+    fn note_of(&self, config: &ServerInstanceConfig) -> Option<LaunchNote> {
+        (config.server_type != ServerType::External).then(|| self.notes.read(config.id)).flatten()
     }
 
     fn unread_subject(&self, id: Uuid) -> Result<Subject, String> {
@@ -236,17 +240,19 @@ impl InstanceManager {
     }
 
     fn notes_unchanged(&self, subject: &Subject) -> bool {
-        self.notes.read(subject.config.id) == subject.note
-            && subject.neighbours.iter().all(|n| self.notes.read(n.config.id) == n.note)
+        self.note_of(&subject.config) == subject.note
+            && subject.neighbours.iter().all(|n| self.note_of(&n.config) == n.note)
     }
 
     fn remember_note(&self, id: Uuid, note: Option<LaunchNote>) {
         self.lock().activity.entry(id).or_default().last_note = note;
     }
 
-    fn delete_note(&self, id: Uuid, held: &HeldPorts) -> Result<(), String> {
-        self.notes.delete(id, held)?;
-        self.remember_note(id, None);
+    fn delete_note(&self, config: &ServerInstanceConfig, held: &HeldPorts) -> Result<(), String> {
+        if config.server_type != ServerType::External {
+            self.notes.delete(config.id, held)?;
+        }
+        self.remember_note(config.id, None);
         Ok(())
     }
 
@@ -255,7 +261,7 @@ impl InstanceManager {
         if config.server_type == ServerType::External {
             return Ok(vec![]);
         }
-        let noted = self.notes.read(id).map(|note| note.port);
+        let noted = self.note_of(&config).map(|note| note.port);
         Ok(noted.into_iter().chain([config.port]).collect())
     }
 
@@ -368,7 +374,7 @@ impl InstanceManager {
         };
         let Some(events) = begun else { return self.already_under_way(id) };
         self.emit(events);
-        self.delete_note(id, held).map_err(|e| self.start_failed(id, InstanceErrorKind::LaunchFailed, e))?;
+        self.delete_note(&subject.config, held).map_err(|e| self.start_failed(id, InstanceErrorKind::LaunchFailed, e))?;
 
         let probe = self.probe_unclaimed_port(subject)?;
         let (plan, events) = lifecycle::finish_start(&mut self.lock().registry, id, &*subject.driver, &probe);
@@ -488,7 +494,7 @@ impl InstanceManager {
         if let Some((note, _)) = self.live_note(subject)? {
             return Ok(StopTarget::NotedGroup(note.pid));
         }
-        self.delete_note(subject.config.id, held)?;
+        self.delete_note(&subject.config, held)?;
         let listener = self.listener(subject.config.server_type, subject.config.port);
         if matches!(self.owner_of(subject, listener.as_ref())?, ListenerOwner::AnotherInstance(_)) {
             return Ok(StopTarget::AnotherInstancesServer);
@@ -510,7 +516,7 @@ impl InstanceManager {
         match target {
             StopTarget::NotedGroup(group) => {
                 self.host.stop_group(group, grace)?;
-                self.delete_note(config.id, held)?;
+                self.delete_note(config, held)?;
                 Ok(StopOutcome::Stopped)
             }
             StopTarget::FoundListener(pid) => {
