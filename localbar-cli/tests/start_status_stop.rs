@@ -20,6 +20,8 @@ const COMMAND_WAIT: Duration = Duration::from_secs(60);
 const STILL_LOADING_MS: &str = "120000";
 const SIMULTANEOUS_STARTS: usize = 4;
 const ROUNDS: usize = 8;
+const RECOGNISED: &str = "mlx_lm.server";
+const UNRECOGNISED: &str = "somebody-elses-server";
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 struct Bench {
@@ -103,6 +105,35 @@ impl Bench {
         let mut config = ServerInstanceConfig::new(name, ServerType::MlxLm, port, self.config.executable_path.clone());
         config.selected_model_key = self.config.selected_model_key.clone();
         self.save(&[self.config.clone(), config]);
+    }
+
+    fn change_types(&mut self, first: ServerType, second: Option<(&str, ServerType)>) {
+        self.config.server_type = first;
+        let second = second.map(|(name, server_type)| {
+            let mut config = ServerInstanceConfig::new(name, server_type, self.config.port, "ollama");
+            config.selected_model_key = self.config.selected_model_key.clone();
+            config
+        });
+        let configs: Vec<ServerInstanceConfig> = [self.config.clone()].into_iter().chain(second).collect();
+        self.save(&configs);
+    }
+
+    fn run_server_by_hand(&self, file_name: &str) -> Child {
+        let program = self.folder.path().join(file_name);
+        if !program.exists() {
+            std::fs::copy(&self.config.executable_path, &program).unwrap();
+        }
+        let port = self.config.port;
+        let server = Command::new(program).args(["--port", &port.to_string()]).stdout(Stdio::null()).spawn().unwrap();
+        assert!(eventually(|| OsProcessHost.listener_on(port) == Some(server.id())));
+        server
+    }
+
+    fn fails(&self, args: &[&str]) -> String {
+        let output = self.localbar(args);
+        assert!(!output.status.success(), "{args:?}: {}", text(&output.stdout));
+        assert!(output.stdout.is_empty());
+        text(&output.stderr)
     }
 
     fn use_executable(&mut self, executable: &str) {
@@ -260,6 +291,70 @@ fn a_running_server_is_still_found_and_stopped_after_its_instance_moved_to_anoth
     assert!(bench.succeeds(&["start", "Fake"]).contains("already running"));
     assert!(bench.succeeds(&["stop", "Fake"]).contains("Stopped"));
     assert!(processes_naming(bench.folder.path()).is_empty());
+}
+
+#[test]
+fn a_server_run_by_hand_is_stopped() {
+    let bench = Bench::new();
+    let mut server = bench.run_server_by_hand(RECOGNISED);
+    assert!(bench.succeeds(&["status"]).contains("Running"));
+    assert_eq!(bench.succeeds(&["stop", "Fake"]), "Stopped \"Fake\".\n");
+    assert!(eventually(|| server.try_wait().unwrap().is_some()));
+    assert!(bench.succeeds(&["status"]).contains("Stopped"));
+}
+
+#[test]
+fn a_server_localbar_does_not_recognise_is_left_running_and_the_stop_fails() {
+    for (server_type, file_name) in [(ServerType::MlxLm, UNRECOGNISED), (ServerType::External, RECOGNISED)] {
+        let mut bench = Bench::new();
+        bench.change_types(server_type, None);
+        let mut server = bench.run_server_by_hand(file_name);
+        let message = bench.fails(&["stop", "Fake"]);
+        assert!(message.contains("LocalBar didn't start this server, so it wasn't stopped"), "{message}");
+        assert!(server.try_wait().unwrap().is_none());
+    }
+}
+
+#[test]
+fn an_unrelated_process_that_does_not_answer_is_not_the_instances_server() {
+    let bench = Bench::new();
+    let _never_answers = TcpListener::bind(("127.0.0.1", bench.config.port)).unwrap();
+    assert!(bench.succeeds(&["stop", "Fake"]).contains("Nothing to stop"));
+    assert!(bench.fails(&["start", "Fake"]).contains("is in use by another process"));
+}
+
+#[test]
+fn a_crashed_servers_note_is_cleared_by_stop() {
+    let bench = Bench::new();
+    bench.succeeds(&["start", "Fake"]);
+    bench.status_until("Running");
+    let pid = OsProcessHost.listener_on(bench.config.port).unwrap();
+    OsProcessHost.stop(pid, Duration::ZERO).unwrap();
+    assert!(bench.succeeds(&["status"]).contains("exited unexpectedly"));
+    assert!(bench.succeeds(&["stop", "Fake"]).contains("Nothing to stop"));
+    assert!(bench.succeeds(&["status"]).contains("Stopped"));
+}
+
+#[test]
+fn a_server_two_instances_could_own_is_left_running_and_the_stop_says_why() {
+    let bench = Bench::new();
+    bench.add_instance("Second", bench.config.port);
+    let mut server = bench.run_server_by_hand(RECOGNISED);
+    assert!(bench.fails(&["stop", "Fake"]).contains("LocalBar can't tell which one it belongs to"));
+    assert!(server.try_wait().unwrap().is_none());
+}
+
+#[test]
+fn a_server_run_by_hand_belongs_to_the_one_instance_on_its_port_of_its_type() {
+    let mut bench = Bench::new();
+    bench.change_types(ServerType::MlxLm, Some(("Other", ServerType::Ollama)));
+    let mut server = bench.run_server_by_hand(RECOGNISED);
+    assert!(bench.fails(&["start", "Other"]).contains("is in use by \"Fake\""));
+    let status = bench.succeeds(&["status"]);
+    assert_eq!((status.matches("Running").count(), status.matches("Stopped").count()), (1, 1), "{status}");
+    assert!(bench.succeeds(&["stop", "Other"]).contains("Nothing to stop"));
+    assert!(server.try_wait().unwrap().is_none());
+    assert!(bench.succeeds(&["stop", "Fake"]).contains("Stopped"));
 }
 
 #[test]

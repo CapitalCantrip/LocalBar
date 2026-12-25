@@ -322,8 +322,9 @@ impl InstanceManager {
     fn sight(&self, subject: &Subject) -> Result<Sighting, String> {
         let note = self.look_at_note(subject)?;
         let noted_port = if let NoteSeen::Live(server) = &note { Some(server.port) } else { None };
-        let port = self.probe(subject, noted_port.unwrap_or(subject.config.port));
-        let owner = self.owner_of(subject, port.listener.as_ref())?;
+        let number = noted_port.unwrap_or(subject.config.port);
+        let port = self.probe(subject, number);
+        let owner = self.owner_of(subject, number, port.listener.as_ref())?;
         let note_changed_elsewhere = subject.activity.last_note != subject.note;
         Ok(Sighting { note, note_changed_elsewhere, port, owner })
     }
@@ -342,13 +343,14 @@ impl InstanceManager {
         })
     }
 
-    fn owner_of(&self, subject: &Subject, listener: Option<&Listener>) -> Result<ListenerOwner, String> {
+    fn owner_of(&self, subject: &Subject, port: u16, listener: Option<&Listener>) -> Result<ListenerOwner, String> {
         let Some(listener) = listener else { return Ok(ListenerOwner::NoInstance) };
         let group = self.host.process_group(listener.pid)?;
         if self.live_note(subject)?.is_some_and(|(note, _)| note.pid == group) {
             return Ok(ListenerOwner::ThisInstance);
         }
-        let holder = self.live_neighbour(subject, |note| note.pid == group)?;
+        let noted = self.live_neighbour(subject, |note| note.pid == group)?;
+        let holder = noted.or_else(|| only_neighbour_recognising(subject, port, listener));
         Ok(holder.map_or(ListenerOwner::NoInstance, ListenerOwner::AnotherInstance))
     }
 
@@ -372,7 +374,7 @@ impl InstanceManager {
 
     fn port_holder(&self, subject: &Subject, probe: &PortProbe) -> Result<Option<String>, String> {
         let ServerInstanceConfig { server_type, port, .. } = subject.config;
-        match self.owner_of(subject, probe.listener.as_ref())? {
+        match self.owner_of(subject, port, probe.listener.as_ref())? {
             ListenerOwner::AnotherInstance(name) => Ok(Some(name)),
             _ if probe.listener.is_some() || server_type == ServerType::External => Ok(None),
             _ => self.live_neighbour(subject, |note| note.port == port),
@@ -544,7 +546,7 @@ impl InstanceManager {
             return Ok(StopTarget::OutOfReach);
         }
         let listener = self.listener(server_type, port);
-        if matches!(self.owner_of(subject, listener.as_ref())?, ListenerOwner::AnotherInstance(_)) {
+        if matches!(self.owner_of(subject, port, listener.as_ref())?, ListenerOwner::AnotherInstance(_)) {
             return Ok(StopTarget::NoServer);
         }
         let recognised = lifecycle::recognised_pid(&*subject.driver, listener.as_ref());
@@ -654,6 +656,15 @@ impl InstanceManager {
         activity.changes += u64::from(!events.is_empty());
         events
     }
+}
+
+fn only_neighbour_recognising(subject: &Subject, port: u16, listener: &Listener) -> Option<String> {
+    let recognises = |driver: &dyn ServerDriver| lifecycle::recognised_pid(driver, Some(listener)).is_some();
+    if recognises(&*subject.driver) {
+        return None;
+    }
+    let mut owners = subject.neighbours.iter().filter(|n| n.config.port == port && recognises(&*n.driver));
+    owners.next().filter(|_| owners.next().is_none()).map(|n| n.config.name.clone())
 }
 
 fn spawn_spec(plan: LaunchPlan, log_file: &Path) -> SpawnSpec {
