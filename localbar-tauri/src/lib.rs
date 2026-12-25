@@ -365,6 +365,9 @@ fn emit_lifecycle_events(app: &AppHandle, events: Vec<LifecycleEvent>) {
                     .record(id, lifecycle::reconnect_notice(pid));
                 app.emit("instance-reconnected", notice).ok();
             }
+            LifecycleEvent::ModelMemoryNotSaved { id, reason } => {
+                eprintln!("[localbar] could not remember the settings of instance {id}: {reason}");
+            }
         }
     }
 }

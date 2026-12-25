@@ -25,6 +25,7 @@ pub struct StartProbe {
 pub enum LifecycleEvent {
     PhaseChanged(Uuid, InstancePhase),
     Reconnected { id: Uuid, pid: Option<u32> },
+    ModelMemoryNotSaved { id: Uuid, reason: String },
 }
 
 #[derive(Debug, Clone)]
@@ -272,8 +273,9 @@ pub fn finish_warm_load(
 
 fn finish_warm_load_ok(reg: &mut InstanceRegistry, id: Uuid, driver: &dyn ServerDriver) -> Vec<LifecycleEvent> {
     let elapsed = reg.consume_start_time(id).map(|t| t.elapsed()).unwrap_or_default();
-    persist_startup_metrics(reg, id, driver, elapsed);
-    phase_events(reg, id, InstancePhase::Running)
+    let mut events = phase_events(reg, id, InstancePhase::Running);
+    events.extend(persist_startup_metrics(reg, id, driver, elapsed));
+    events
 }
 
 fn finish_warm_load_err(reg: &mut InstanceRegistry, id: Uuid, old_key: &Option<String>, msg: &str) -> Vec<LifecycleEvent> {
@@ -311,9 +313,10 @@ pub fn poll_once(
     }
 
     if health {
-        persist_startup_metrics(reg, id, driver, since_phase_entered);
         reg.consume_start_time(id);
-        return (PollOutcome::Done, phase_events(reg, id, InstancePhase::Running));
+        let mut events = phase_events(reg, id, InstancePhase::Running);
+        events.extend(persist_startup_metrics(reg, id, driver, since_phase_entered));
+        return (PollOutcome::Done, events);
     }
 
     if since_phase_entered >= STARTUP_TIMEOUT {
@@ -477,21 +480,34 @@ fn done_with_error(
     (PollOutcome::Done, events)
 }
 
-fn persist_startup_metrics(reg: &mut InstanceRegistry, id: Uuid, driver: &dyn ServerDriver, elapsed: Duration) {
-    let Ok(ran) = effective_params(reg, id, driver) else { return };
-    crate::update_model_memory(reg, id, ran).ok();
-    crate::push_restart_duration_sample(reg, id, elapsed.as_secs_f64()).ok();
+fn persist_startup_metrics(
+    reg: &mut InstanceRegistry,
+    id: Uuid,
+    driver: &dyn ServerDriver,
+    elapsed: Duration,
+) -> Option<LifecycleEvent> {
+    let saved = remember_params(reg, id, driver)
+        .and_then(|()| crate::push_restart_duration_sample(reg, id, elapsed.as_secs_f64()));
+    saved.err().map(|reason| LifecycleEvent::ModelMemoryNotSaved { id, reason })
+}
+
+fn remember_params(reg: &mut InstanceRegistry, id: Uuid, driver: &dyn ServerDriver) -> Result<(), String> {
+    if reg.get_active_profile_params(id).is_some() {
+        return Ok(());
+    }
+    let ran = effective_params(reg, id, driver)?;
+    crate::update_model_memory(reg, id, ran)
 }
 
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
-    use crate::persistence::InMemoryPersistence;
+    use crate::persistence::{InMemoryPersistence, Persistence, ReadOnlyPersistence, STATE_FILE_NAME};
     use crate::registry::InstanceRegistry;
     use crate::testing::MockDriver;
     use crate::types::{
-        CanonicalParam, InstancePhase, ModelMemory, ModelMemoryKey, ParamValue, ParamValues, ServerInstanceConfig, ServerType,
+        CanonicalParam, InstancePhase, ModelMemory, ModelMemoryKey, NamedProfile, ParamValue, ParamValues, ServerInstanceConfig, ServerType,
     };
     use uuid::Uuid;
 
@@ -581,14 +597,14 @@ mod tests {
     fn phase_of(events: &[LifecycleEvent]) -> Option<InstancePhase> {
         events.iter().rev().find_map(|e| match e {
             LifecycleEvent::PhaseChanged(_, p) => Some(p.clone()),
-            LifecycleEvent::Reconnected { .. } => None,
+            _ => None,
         })
     }
 
     fn reconnected_pid(events: &[LifecycleEvent]) -> Option<Option<u32>> {
         events.iter().find_map(|e| match e {
             LifecycleEvent::Reconnected { pid, .. } => Some(*pid),
-            LifecycleEvent::PhaseChanged(..) => None,
+            _ => None,
         })
     }
 
@@ -1171,14 +1187,13 @@ mod tests {
         let mut cfg = mlx_config("model-a");
         cfg.instance_params = params(&[(CanonicalParam::MaxTokens, ParamValue::Int(512))]);
         let id = reg.add_instance(cfg);
-        remember(&mut reg, ServerType::MlxLm, "model-a", params(&[(CanonicalParam::Temperature, ParamValue::Double(0.3))]));
         let driver = MockDriver::new_unhealthy(ServerType::MlxLm);
 
         let (plan, _) = start(&mut reg, id, &driver, None);
 
         assert!(plan.is_some());
         let launched = last_launch_params(&driver);
-        assert_eq!(launched.values.get(&CanonicalParam::Temperature), Some(&ParamValue::Double(0.3)));
+        assert_eq!(launched.values.get(&CanonicalParam::Temperature), Some(&ParamValue::Double(0.8)));
         assert_eq!(launched.values.get(&CanonicalParam::MaxTokens), Some(&ParamValue::Int(512)));
         assert_eq!(launched.values.get(&CanonicalParam::ContextLength), Some(&ParamValue::Int(4096)));
     }
@@ -1234,6 +1249,57 @@ mod tests {
 
         let key = ModelMemoryKey { server_type: ServerType::MlxLm, model_key: "model-a".into() };
         assert_eq!(reg.get_model_memory(&key).unwrap().last_used_params, ran);
+    }
+
+    fn run_once(reg: &mut InstanceRegistry, id: Uuid, driver: &MockDriver) -> Vec<LifecycleEvent> {
+        start(reg, id, driver, None);
+        poll_once(reg, id, driver, true, true, Duration::from_secs(1), PollContext::Startup).1
+    }
+
+    #[test]
+    fn a_new_instance_of_a_model_starts_from_the_last_working_setup() {
+        let mut reg = make_registry();
+        let mut tuned = mlx_config("model-a");
+        tuned.instance_params = params(&[(CanonicalParam::Temperature, ParamValue::Double(0.7))]);
+        let tuned = reg.add_instance(tuned);
+        let fresh = reg.add_instance(mlx_config("model-a"));
+        let driver = MockDriver::new_unhealthy(ServerType::MlxLm);
+
+        run_once(&mut reg, tuned, &driver);
+        run_once(&mut reg, fresh, &driver);
+        assert_eq!(last_launch_params(&driver).values.get(&CanonicalParam::Temperature), Some(&ParamValue::Double(0.7)));
+    }
+
+    #[test]
+    fn a_run_with_an_active_profile_keeps_its_restart_time_but_not_its_params() {
+        let profile = NamedProfile {
+            id: Uuid::new_v4(),
+            name: "hot".into(),
+            params: params(&[(CanonicalParam::Temperature, ParamValue::Double(1.5))]),
+            server_type: None,
+        };
+        let mut persistence = InMemoryPersistence::default();
+        persistence.save_profiles(std::slice::from_ref(&profile)).unwrap();
+        let mut reg = InstanceRegistry::new(Box::new(persistence));
+        reg.load_profiles().unwrap();
+        let id = reg.add_instance(mlx_config("model-a"));
+        reg.update_config(id, |c| c.active_profile_id = Some(profile.id)).unwrap();
+
+        run_once(&mut reg, id, &MockDriver::new_unhealthy(ServerType::MlxLm));
+        let key = ModelMemoryKey { server_type: ServerType::MlxLm, model_key: "model-a".into() };
+        let memory = reg.get_model_memory(&key).unwrap();
+        assert_eq!(memory.last_used_params, ParamValues::default());
+        assert_eq!(memory.restart_duration_samples, vec![1.0]);
+    }
+
+    #[test]
+    fn a_model_memory_that_cannot_be_saved_is_reported_and_the_server_still_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reg = InstanceRegistry::new(Box::new(ReadOnlyPersistence::new(dir.path().join(STATE_FILE_NAME))));
+        let id = reg.add_instance(mlx_config("model-a"));
+        let events = run_once(&mut reg, id, &MockDriver::new_unhealthy(ServerType::MlxLm));
+        assert_eq!(reg.get_phase(id), Some(&InstancePhase::Running));
+        assert!(matches!(events.last(), Some(LifecycleEvent::ModelMemoryNotSaved { id: about, .. }) if *about == id));
     }
 
     #[test]

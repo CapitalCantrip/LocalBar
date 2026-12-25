@@ -47,6 +47,12 @@ pub struct ParamValues {
     pub system_prompt: Option<String>,
 }
 
+impl ParamValues {
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty() && self.system_prompt.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[cfg_attr(feature = "ts", ts(export))]

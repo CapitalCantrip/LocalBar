@@ -24,7 +24,7 @@ fn layer(
     profile: Option<&ParamValues>,
 ) -> ParamValues {
     let mut effective = defaults_of(driver_defaults);
-    if let Some(memory) = memory {
+    if let Some(memory) = memory.filter(|_| instance.is_empty()) {
         overlay(&mut effective, memory, SystemPromptRule::FallBackWhenUnset);
     }
     overlay(&mut effective, instance, SystemPromptRule::FallBackWhenUnset);
@@ -81,6 +81,7 @@ mod tests {
     const MODEL: &str = "model-a";
     const MOCK_DEFAULT_TEMPERATURE: f64 = 0.8;
     const MOCK_DEFAULT_CONTEXT_LENGTH: i64 = 4096;
+    const MOCK_DEFAULT_MAX_TOKENS: i64 = 2048;
 
     struct Layers {
         memory: Option<ParamValues>,
@@ -143,9 +144,12 @@ mod tests {
     }
 
     #[test]
-    fn instance_params_override_model_memory() {
-        let params = effective(Layers { memory: Some(temperature(0.3)), instance: temperature(0.7), ..Layers::default() });
+    fn instance_params_replace_model_memory() {
+        let mut memory = temperature(0.3);
+        memory.values.insert(CanonicalParam::MaxTokens, ParamValue::Int(100));
+        let params = effective(Layers { memory: Some(memory), instance: temperature(0.7), ..Layers::default() });
         assert_eq!(temperature_of(&params), Some(&ParamValue::Double(0.7)));
+        assert_eq!(params.values.get(&CanonicalParam::MaxTokens), Some(&ParamValue::Int(MOCK_DEFAULT_MAX_TOKENS)));
     }
 
     #[test]
@@ -168,15 +172,15 @@ mod tests {
     }
 
     #[test]
-    fn a_cleared_instance_field_falls_back_to_model_memory() {
+    fn a_cleared_instance_field_falls_back_to_the_driver_default_even_when_the_model_is_remembered() {
         let mut instance = ParamValues::default();
         instance.values.insert(CanonicalParam::MaxTokens, ParamValue::Int(256));
         let params = effective(Layers { memory: Some(temperature(0.3)), instance, ..Layers::default() });
-        assert_eq!(temperature_of(&params), Some(&ParamValue::Double(0.3)));
+        assert_eq!(temperature_of(&params), Some(&ParamValue::Double(MOCK_DEFAULT_TEMPERATURE)));
     }
 
     #[test]
-    fn a_cleared_instance_field_falls_back_to_the_driver_default_without_memory() {
+    fn an_instance_without_saved_params_uses_driver_defaults_when_the_model_is_not_remembered() {
         let params = effective(Layers { instance: ParamValues::default(), ..Layers::default() });
         assert_eq!(temperature_of(&params), Some(&ParamValue::Double(MOCK_DEFAULT_TEMPERATURE)));
     }
@@ -204,13 +208,13 @@ mod tests {
     }
 
     #[test]
-    fn a_cleared_instance_system_prompt_falls_back_to_the_model_memory_prompt() {
+    fn a_cleared_instance_system_prompt_stays_cleared_when_the_model_remembers_one() {
         let params = effective(Layers {
             memory: Some(prompt(Some("from memory"))),
-            instance: prompt(None),
+            instance: temperature(0.7),
             ..Layers::default()
         });
-        assert_eq!(params.system_prompt.as_deref(), Some("from memory"));
+        assert_eq!(params.system_prompt, None);
     }
 
     #[test]

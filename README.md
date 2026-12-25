@@ -33,7 +33,7 @@ LocalBar fills that gap.
 
 **Model control**
 - Switch models with one click; LocalBar handles the API call or server restart as required
-- Auto-remembers last-used parameters per model and restores them on switch
+- Auto-remembers last-used parameters per model and gives them to instances with no saved parameters of their own
 - One-click rollback button after a failed model switch
 
 **Generation parameters**
@@ -209,7 +209,7 @@ localbar/
 - Adopts servers that are already running, detects port conflicts, and offers Adopt/Retry
 - Optionally keeps servers running when LocalBar quits, and restores them on the next launch. Asks which to start when several would launch at once
 - Lists Ollama models even when the Ollama app isn't running. Model folders can be set globally or per server
-- Each server type shows only the parameters it supports. Parameters are remembered per model
+- Each server type shows only the parameters it supports. Parameters are remembered per model, for instances with none saved
 - Several servers at once, with a memory warning before starting another
 - Tray popover for day-to-day control, plus a Settings window. The tray icon has four states
 - Shows the app version and checks GitHub once a day for new releases (can be turned off)
