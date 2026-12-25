@@ -1,6 +1,7 @@
 mod endpoint;
 mod launch_notes;
 mod refresh;
+mod removal;
 mod stop;
 
 use std::sync::{Arc, Mutex};

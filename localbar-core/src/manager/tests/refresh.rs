@@ -640,9 +640,7 @@ fn a_local_process_on_the_same_port_number_has_nothing_to_do_with_an_external_in
 
 #[test]
 fn no_probe_runs_while_the_registry_is_locked() {
-    let config = instance("Work", ServerType::MlxLm, PORT);
-    let neighbour = instance("Personal", ServerType::MlxLm, PORT);
-    let b = bench(&[config.clone(), neighbour.clone()]);
+    let (b, work, personal) = two_mlx_servers();
     let blocked = Arc::new(Mutex::new(Vec::new()));
     let (manager, seen) = (b.manager.clone(), blocked.clone());
     let check: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -653,13 +651,19 @@ fn no_probe_runs_while_the_registry_is_locked() {
     *b.during_health_check.lock().unwrap() = check.clone();
     b.host.during_every_probe(move || check());
 
-    let pid = b.launch(config.id);
+    let pid = b.launch(work);
     b.become_healthy(pid);
     b.manager.refresh();
     b.crash(pid);
     b.manager.refresh();
-    b.server_started_by_hand(PORT);
+    let server = b.server_started_by_hand(PORT);
     b.manager.refresh();
+    b.crash(server);
+    assert_eq!(b.manager.change_endpoint(work, "localhost", PORT), Ok(()));
+    b.launch(personal);
+    assert_eq!(b.manager.stop(personal), Ok(StopOutcome::Stopped));
+    b.launch(personal);
+    assert_eq!(b.manager.remove(personal), Ok(Removal::Removed));
     let blocked = blocked.lock().unwrap();
     assert!(!blocked.is_empty() && !blocked.contains(&true), "{blocked:?}");
 }

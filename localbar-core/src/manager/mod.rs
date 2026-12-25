@@ -5,6 +5,7 @@ mod port_lock;
 mod tests;
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
@@ -32,7 +33,6 @@ const REFRESH_ATTEMPTS: usize = 3;
 const WAIT_WHILE_STARTING: Duration = Duration::from_millis(500);
 const WAIT_WITH_WINDOW_VISIBLE: Duration = Duration::from_secs(5);
 const WAIT_IN_BACKGROUND: Duration = Duration::from_secs(60);
-const NOT_BUILT: &str = "this isn't available through the manager yet";
 
 pub type DriverFactory = Arc<dyn Fn(&InstanceRegistry, &ServerInstanceConfig) -> Box<dyn ServerDriver> + Send + Sync>;
 pub type EventSink = Arc<dyn Fn(&LifecycleEvent) + Send + Sync>;
@@ -48,6 +48,30 @@ pub enum StartOutcome {
 pub enum StopOutcome {
     Stopped,
     NotRunning,
+}
+
+#[must_use = "the instance's server may still be running, and the user has to be told"]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Removal {
+    Removed,
+    ServerLeftRunning(LeftServer),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftServer {
+    pub name: String,
+    pub port: u16,
+    pub reason: String,
+}
+
+impl fmt::Display for LeftServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { name, port, reason } = self;
+        write!(
+            f,
+            "\"{name}\" was removed, but its server is still running on port {port}. LocalBar no longer manages it, so you must stop it where you started it. Why it wasn't stopped: {reason}"
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -200,8 +224,15 @@ impl InstanceManager {
         Ok(())
     }
 
-    pub fn remove(&self, _id: Uuid) -> Result<(), String> {
-        Err(NOT_BUILT.to_string())
+    pub fn remove(&self, id: Uuid) -> Result<Removal, String> {
+        let held = self.hold_ports(id)?;
+        self.refresh_instance(id);
+        let _turn = self.take_turn(id);
+        let subject = self.subject(id)?;
+        self.remember_note(id, subject.note.clone());
+        let removal = self.stop_before_removal(&subject, &held);
+        self.lock().registry.remove_and_save(id)?;
+        Ok(removal)
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -553,6 +584,22 @@ impl InstanceManager {
 
     fn answers(&self, subject: &Subject) -> bool {
         subject.driver.health_check(&subject.config) == HealthStatus::Healthy
+    }
+
+    fn stop_before_removal(&self, subject: &Subject, held: &HeldPorts) -> Removal {
+        let ServerInstanceConfig { id, ref name, port, .. } = subject.config;
+        let stopped = self.lock().registry.get_phase(id) == Some(&InstancePhase::Stopped);
+        let noted_port = match self.live_note(subject) {
+            Ok(None) if stopped => return Removal::Removed,
+            Ok(live) => live.map(|(note, _)| note.port),
+            Err(_) => None,
+        };
+        match self.stop_server(subject, held) {
+            Ok(_) => Removal::Removed,
+            Err(reason) => {
+                Removal::ServerLeftRunning(LeftServer { name: name.clone(), port: noted_port.unwrap_or(port), reason })
+            }
+        }
     }
 
     fn move_if_idle(&self, id: Uuid, host: &str, port: u16) -> Result<(), String> {

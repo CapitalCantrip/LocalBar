@@ -60,6 +60,12 @@ impl InstanceRegistry {
         Ok(())
     }
 
+    pub(crate) fn remove_and_save(&mut self, id: Uuid) -> Result<(), String> {
+        let remaining: Vec<_> = self.all_configs().filter(|c| c.id != id).cloned().collect();
+        self.persistence.save_instances(&remaining)?;
+        self.remove_instance(id)
+    }
+
     pub fn set_phase(&mut self, id: Uuid, phase: InstancePhase) -> Result<(), String> {
         match self.instances.iter_mut().find(|r| r.config.id == id) {
             Some(r) => { r.phase = phase; r.observed = false; Ok(()) }
