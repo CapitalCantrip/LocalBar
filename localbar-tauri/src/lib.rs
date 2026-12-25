@@ -110,6 +110,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(data_dir: std::path::PathBuf) -> Self {
         let persistence = FilePersistence::new(data_dir.join(persistence::STATE_FILE_NAME));
+        persistence.remove_stale_temp_files(std::time::SystemTime::now()).ok();
         let registry = InstanceRegistry::new(Box::new(persistence));
         Self {
             registry: Mutex::new(registry),

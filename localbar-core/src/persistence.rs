@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs::{OpenOptions, Permissions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use crate::update_check::UpdateCheckOutcome;
 use crate::types::{AppSettings, DiscoveryConfig, ModelMemory, ModelMemoryKey, NamedProfile, ServerInstanceConfig};
@@ -101,6 +102,8 @@ impl Persistence for InMemoryPersistence {
 
 pub const STATE_FILE_NAME: &str = "state.json";
 const TEMP_FILE_PREFIX: &str = ".state.json.";
+const TEMP_FILE_SUFFIX: &str = ".tmp";
+const TEMP_FILE_STALE_AFTER: Duration = Duration::from_secs(60 * 60);
 #[cfg(unix)]
 const NEW_FILE_MODE_BEFORE_UMASK: u32 = 0o666;
 const APP_IDENTIFIER: &str = "com.localbar.app";
@@ -233,13 +236,14 @@ fn new_temp_file(folder: &Path) -> std::io::Result<tempfile::NamedTempFile> {
     use std::os::unix::fs::PermissionsExt;
     tempfile::Builder::new()
         .prefix(TEMP_FILE_PREFIX)
+        .suffix(TEMP_FILE_SUFFIX)
         .permissions(Permissions::from_mode(NEW_FILE_MODE_BEFORE_UMASK))
         .tempfile_in(folder)
 }
 
 #[cfg(not(unix))]
 fn new_temp_file(folder: &Path) -> std::io::Result<tempfile::NamedTempFile> {
-    tempfile::Builder::new().prefix(TEMP_FILE_PREFIX).tempfile_in(folder)
+    tempfile::Builder::new().prefix(TEMP_FILE_PREFIX).suffix(TEMP_FILE_SUFFIX).tempfile_in(folder)
 }
 
 fn permissions_if_writable(path: &Path) -> std::io::Result<Option<Permissions>> {
@@ -250,9 +254,28 @@ fn permissions_if_writable(path: &Path) -> std::io::Result<Option<Permissions>> 
     }
 }
 
+fn is_stale_temp_file(entry: &std::fs::DirEntry, now: SystemTime) -> bool {
+    let name = entry.file_name();
+    let named_like_ours =
+        name.to_str().is_some_and(|name| name.starts_with(TEMP_FILE_PREFIX) && name.ends_with(TEMP_FILE_SUFFIX));
+    let age = || now.duration_since(entry.metadata().ok()?.modified().ok()?).ok();
+    named_like_ours && age().is_some_and(|age| age > TEMP_FILE_STALE_AFTER)
+}
+
 impl FilePersistence {
     pub fn new(path: PathBuf) -> Self {
         Self { path }
+    }
+
+    pub fn remove_stale_temp_files(&self, now: SystemTime) -> std::io::Result<()> {
+        let target = link_destination(&self.path)?;
+        let folder = target.parent().unwrap_or(Path::new("."));
+        for entry in std::fs::read_dir(folder)?.flatten() {
+            if is_stale_temp_file(&entry, now) {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
     }
 
     fn read(&self) -> Result<StorageFile, String> {
@@ -419,13 +442,32 @@ mod tests {
     fn a_temporary_file_left_by_a_crash_affects_neither_loading_nor_saving() {
         let dir = tempfile::tempdir().unwrap();
         let (_, mut p) = saved_state(dir.path());
-        let leftover = dir.path().join(format!("{TEMP_FILE_PREFIX}abc123"));
+        let leftover = dir.path().join(format!("{TEMP_FILE_PREFIX}abc123{TEMP_FILE_SUFFIX}"));
         std::fs::write(&leftover, "{\"instances\": [").unwrap();
         set_mode(&leftover, 0o444);
 
         assert_eq!(p.load_instances().unwrap().len(), 1);
         p.save_instances(&[]).unwrap();
         assert!(p.load_instances().unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_temporary_files_from_an_old_crash_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, p) = saved_state(dir.path());
+        let leftover = new_temp_file(dir.path()).unwrap().keep().unwrap().1;
+        let not_ours = [".state.json.swp", "notes.tmp"];
+        for name in not_ours {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+
+        p.remove_stale_temp_files(SystemTime::now()).unwrap();
+        assert!(leftover.exists(), "a save in progress must not lose its file");
+
+        p.remove_stale_temp_files(SystemTime::now() + TEMP_FILE_STALE_AFTER * 2).unwrap();
+        let mut left = file_names(dir.path());
+        left.sort();
+        assert_eq!(left, [not_ours[0], not_ours[1], STATE_FILE_NAME]);
     }
 
     #[test]
