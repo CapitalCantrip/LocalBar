@@ -161,4 +161,4 @@ This settles the three questions *Consequences* left open for S1a, and how the p
 
 ### Module map
 
-No module is added. Launch notes and the port lock live inside `manager`. `ProcessHost` also reports a process's group and start time, a group's members, and when the machine started. The data folder is resolved by one function in core, so the command line and the app open the same one.
+No module is added. Launch notes and the port lock live inside `manager`. `ProcessHost` also reports a process's group and start time, a group's members, and the system's boot identifier (not a clock time). The data folder is resolved by one function in core, so the command line and the app open the same one.

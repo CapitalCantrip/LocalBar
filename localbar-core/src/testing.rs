@@ -216,12 +216,21 @@ impl Clock for HandClock {
 
 const FIRST_FAKE_PID: u32 = 1000;
 
+struct FakeProcess {
+    command_line: String,
+    group: u32,
+    start_time: u64,
+}
+
 #[derive(Default)]
 struct FakeProcesses {
-    running: HashMap<u32, String>,
+    running: HashMap<u32, FakeProcess>,
     listeners: HashMap<u16, u32>,
     spawned: Vec<SpawnSpec>,
     stopped: Vec<u32>,
+    stopped_groups: Vec<u32>,
+    started_since_boot: u32,
+    boots: u32,
     next_spawn_error: Option<SpawnError>,
     unstoppable: bool,
 }
@@ -244,7 +253,27 @@ fn interrupt(interruption: &Interruption) {
 
 impl FakeProcessHost {
     pub fn add_process(&self, command_line: &str) -> u32 {
-        self.processes.lock().unwrap().add(command_line)
+        self.processes.lock().unwrap().add(command_line, None)
+    }
+
+    pub fn add_child(&self, parent: u32, command_line: &str) -> u32 {
+        let mut processes = self.processes.lock().unwrap();
+        let group = processes.running[&parent].group;
+        processes.add(command_line, Some(group))
+    }
+
+    pub fn reuse_pid(&self, pid: u32, command_line: &str) {
+        let mut processes = self.processes.lock().unwrap();
+        processes.remove(pid);
+        processes.insert(pid, command_line, pid);
+    }
+
+    pub fn reboot(&self) {
+        let mut processes = self.processes.lock().unwrap();
+        processes.running.clear();
+        processes.listeners.clear();
+        processes.started_since_boot = 0;
+        processes.boots += 1;
     }
 
     pub fn listen(&self, pid: u32, port: u16) {
@@ -278,13 +307,31 @@ impl FakeProcessHost {
     pub fn stopped(&self) -> Vec<u32> {
         self.processes.lock().unwrap().stopped.clone()
     }
+
+    pub fn stopped_groups(&self) -> Vec<u32> {
+        self.processes.lock().unwrap().stopped_groups.clone()
+    }
 }
 
 impl FakeProcesses {
-    fn add(&mut self, command_line: &str) -> u32 {
-        let pid = FIRST_FAKE_PID + (self.running.len() + self.spawned.len() + self.stopped.len()) as u32;
-        self.running.insert(pid, command_line.to_string());
+    fn add(&mut self, command_line: &str, group: Option<u32>) -> u32 {
+        let pid = FIRST_FAKE_PID + self.started_since_boot;
+        self.insert(pid, command_line, group.unwrap_or(pid));
         pid
+    }
+
+    fn insert(&mut self, pid: u32, command_line: &str, group: u32) {
+        self.started_since_boot += 1;
+        let start_time = u64::from(self.started_since_boot);
+        self.running.insert(pid, FakeProcess { command_line: command_line.to_string(), group, start_time });
+    }
+
+    fn members(&self, group: u32) -> Vec<u32> {
+        self.running.iter().filter(|(_, process)| process.group == group).map(|(pid, _)| *pid).collect()
+    }
+
+    fn find(&self, pid: u32) -> Result<&FakeProcess, String> {
+        self.running.get(&pid).ok_or_else(|| format!("process {pid} isn't running"))
     }
 
     fn remove(&mut self, pid: u32) {
@@ -300,7 +347,7 @@ impl ProcessHost for FakeProcessHost {
         if let Some(error) = processes.next_spawn_error.take() {
             return Err(error);
         }
-        let pid = processes.add(&format!("{} {}", spec.program, spec.arguments.join(" ")));
+        let pid = processes.add(&format!("{} {}", spec.program, spec.arguments.join(" ")), None);
         processes.spawned.push(spec.clone());
         Ok(pid)
     }
@@ -310,7 +357,7 @@ impl ProcessHost for FakeProcessHost {
     }
 
     fn args(&self, pid: u32) -> Option<String> {
-        self.processes.lock().unwrap().running.get(&pid).cloned()
+        self.processes.lock().unwrap().running.get(&pid).map(|p| p.command_line.clone())
     }
 
     fn listener_on(&self, port: u16) -> Option<u32> {
@@ -330,5 +377,32 @@ impl ProcessHost for FakeProcessHost {
         }
         processes.remove(pid);
         Ok(())
+    }
+
+    fn stop_group(&self, group: u32, _grace: Duration) -> Result<(), String> {
+        interrupt(&self.during_stop);
+        let mut processes = self.processes.lock().unwrap();
+        processes.stopped_groups.push(group);
+        if processes.unstoppable {
+            return Err(format!("process group {group} survived SIGKILL"));
+        }
+        processes.members(group).into_iter().for_each(|pid| processes.remove(pid));
+        Ok(())
+    }
+
+    fn process_group(&self, pid: u32) -> Result<u32, String> {
+        self.processes.lock().unwrap().find(pid).map(|process| process.group)
+    }
+
+    fn start_time(&self, pid: u32) -> Result<u64, String> {
+        self.processes.lock().unwrap().find(pid).map(|process| process.start_time)
+    }
+
+    fn group_members(&self, group: u32) -> Result<Vec<u32>, String> {
+        Ok(self.processes.lock().unwrap().members(group))
+    }
+
+    fn boot_id(&self) -> Result<String, String> {
+        Ok(format!("boot-{}", self.processes.lock().unwrap().boots))
     }
 }

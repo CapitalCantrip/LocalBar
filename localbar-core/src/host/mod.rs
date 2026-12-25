@@ -8,8 +8,6 @@ use crate::executable::ExecutableNotFound;
 
 pub use os::OsProcessHost;
 
-const NOT_BUILT: &str = "this process check isn't available yet";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpawnSpec {
     pub program: String,
@@ -41,20 +39,9 @@ pub trait ProcessHost: Send + Sync {
     fn listener_on(&self, port: u16) -> Option<u32>;
     fn port_is_open(&self, host: &str, port: u16) -> bool;
     fn stop(&self, pid: u32, grace: Duration) -> Result<(), String>;
-
-    fn process_group(&self, _pid: u32) -> Result<u32, String> {
-        Err(NOT_BUILT.to_string())
-    }
-
-    fn start_time(&self, _pid: u32) -> Result<u64, String> {
-        Err(NOT_BUILT.to_string())
-    }
-
-    fn group_members(&self, _group: u32) -> Result<Vec<u32>, String> {
-        Err(NOT_BUILT.to_string())
-    }
-
-    fn boot_id(&self) -> Result<String, String> {
-        Err(NOT_BUILT.to_string())
-    }
+    fn stop_group(&self, group: u32, grace: Duration) -> Result<(), String>;
+    fn process_group(&self, pid: u32) -> Result<u32, String>;
+    fn start_time(&self, pid: u32) -> Result<u64, String>;
+    fn group_members(&self, group: u32) -> Result<Vec<u32>, String>;
+    fn boot_id(&self) -> Result<String, String>;
 }
