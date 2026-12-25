@@ -460,22 +460,15 @@ impl InstanceManager {
             }
             StopTarget::FoundListener(pid) => {
                 self.host.stop(pid, grace)?;
-                self.require_free_port(config)?;
-                Ok(StopOutcome::Stopped)
+                self.stop_verdict(StopKill::AdoptedPid, config).map(|()| StopOutcome::Stopped)
             }
-            StopTarget::NoServerFound => {
-                let open = self.host.port_is_open(&config.host, config.port);
-                lifecycle::stop_outcome(StopKill::Nothing, config.port, open).map(|()| StopOutcome::NotRunning)
-            }
+            StopTarget::NoServerFound => self.stop_verdict(StopKill::Nothing, config).map(|()| StopOutcome::NotRunning),
             StopTarget::AnotherInstancesServer => Ok(StopOutcome::NotRunning),
         }
     }
 
-    fn require_free_port(&self, config: &ServerInstanceConfig) -> Result<(), String> {
-        if self.host.port_is_open(&config.host, config.port) {
-            return Err(format!("The server was stopped, but port {} is still in use.", config.port));
-        }
-        Ok(())
+    fn stop_verdict(&self, kill: StopKill, config: &ServerInstanceConfig) -> Result<(), String> {
+        lifecycle::stop_outcome(kill, config.port, self.host.port_is_open(&config.host, config.port))
     }
 
     fn recognised_listener(&self, subject: &Subject) -> Option<u32> {

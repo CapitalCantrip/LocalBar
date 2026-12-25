@@ -506,7 +506,8 @@ pub fn stop_outcome(kill: StopKill, port: u16, port_still_open: bool) -> Result<
         (StopKill::Nothing, true) => Err(format!(
             "LocalBar didn't start this server, so it wasn't stopped. It is still listening on port {port}."
         )),
-        _ => Ok(()),
+        (StopKill::AdoptedPid, true) => Err(format!("The server was stopped, but port {port} is still in use.")),
+        (StopKill::SpawnedChild, _) | (_, false) => Ok(()),
     }
 }
 
@@ -1525,8 +1526,10 @@ mod tests {
     }
 
     #[test]
-    fn stop_of_killable_adopted_pid_succeeds_even_if_port_still_open() {
-        assert_eq!(stop_outcome(StopKill::AdoptedPid, 8090, true), Ok(()));
+    fn stop_of_a_server_found_by_its_port_fails_if_the_port_is_still_open() {
+        let still_open = Err("The server was stopped, but port 8090 is still in use.".to_string());
+        assert_eq!(stop_outcome(StopKill::AdoptedPid, 8090, true), still_open);
+        assert_eq!(stop_outcome(StopKill::AdoptedPid, 8090, false), Ok(()));
     }
 
     #[test]
