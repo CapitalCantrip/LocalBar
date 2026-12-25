@@ -1,49 +1,61 @@
 import { useEffect, useState } from 'react'
+import { listen } from '@tauri-apps/api/event'
 import { ipc, type ParamSchemaEntry } from '../ipc'
 import { type CanonicalParam, type ParamValue, type ParamValues, type ServerInstanceConfig } from '../types'
+import { NO_EDITS, withEdits, type ParamEdits } from './paramEdits'
 import { s } from './styles'
 
 export function ParamEditor({ instance, onRefresh }: {
   instance: ServerInstanceConfig
   onRefresh: () => void
 }) {
-  const [params, setParams] = useState<ParamValues | null>(null)
+  const [loaded, setLoaded] = useState<ParamValues | null>(null)
+  const [edits, setEdits] = useState<ParamEdits>(NO_EDITS)
   const [schema, setSchema] = useState<ParamSchemaEntry[]>([])
-  const [systemPrompt, setSystemPrompt] = useState('')
   const [busy, setBusy] = useState(false)
+  const [reloads, setReloads] = useState(0)
   const [takesEffectOnNextStart, setTakesEffectOnNextStart] = useState(false)
 
   useEffect(() => {
     setTakesEffectOnNextStart(false)
-    ipc.getEffectiveParams(instance.id).then(p => {
-      setParams(p)
-      setSystemPrompt(p.system_prompt ?? '')
-    }).catch(() => {})
+  }, [instance.selected_model_key])
+
+  useEffect(() => {
+    const unlisten = listen('phase-changed', () => setReloads(n => n + 1))
+    return () => { void unlisten.then(f => f()) }
+  }, [])
+
+  useEffect(() => {
+    let current = true
+    ipc.getEffectiveParams(instance.id).then(p => { if (current) setLoaded(p) }).catch(() => {})
+    return () => { current = false }
+  }, [instance.id, instance.selected_model_key, reloads])
+
+  useEffect(() => {
     ipc.getParamSchema(instance.server_type).then(setSchema).catch(() => {})
-  }, [instance.id, instance.server_type])
+  }, [instance.server_type])
 
   const setField = (key: CanonicalParam, raw: string, kind: 'double' | 'int') => {
     const num = kind === 'int' ? parseInt(raw, 10) : parseFloat(raw)
     if (raw !== '' && isNaN(num)) return
-    setParams(prev => {
-      if (!prev) return prev
-      const values = { ...prev.values }
-      if (raw === '') { delete values[key] } else { values[key] = { type: kind, value: num } as ParamValue }
-      return { ...prev, values }
-    })
+    const value = raw === '' ? null : { type: kind, value: num } as ParamValue
+    setEdits(prev => ({ ...prev, values: { ...prev.values, [key]: value } }))
   }
 
-  const apply = async () => {
-    if (!params) return
+  const apply = async (params: ParamValues) => {
     setBusy(true)
     try {
-      const saved = await ipc.updateInstanceParams(instance.id, { ...params, system_prompt: systemPrompt || null })
+      const saved = await ipc.updateInstanceParams(instance.id, params)
       setTakesEffectOnNextStart(saved.takes_effect_on_next_start)
+      setLoaded(params)
+      setEdits(NO_EDITS)
+      setReloads(n => n + 1)
       onRefresh()
     } finally { setBusy(false) }
   }
 
-  if (!params) return null
+  if (!loaded) return null
+  const params = withEdits(loaded, edits)
 
   return (
     <div style={s.field}>
@@ -56,6 +68,7 @@ export function ParamEditor({ instance, onRefresh }: {
             type="number"
             step={f.kind === 'double' ? '0.01' : '1'}
             value={(params.values[f.key]?.value as number | undefined) ?? ''}
+            disabled={busy}
             onChange={e => setField(f.key, e.target.value, f.kind)}
           />
         </div>
@@ -64,12 +77,13 @@ export function ParamEditor({ instance, onRefresh }: {
         <label style={{ fontSize: 12, color: '#555' }}>System prompt</label>
         <textarea
           style={{ ...s.input, height: 56, marginTop: 4, resize: 'vertical' as const, display: 'block' }}
-          value={systemPrompt}
-          onChange={e => setSystemPrompt(e.target.value)}
+          value={edits.systemPrompt ?? loaded.system_prompt ?? ''}
+          disabled={busy}
+          onChange={e => setEdits(prev => ({ ...prev, systemPrompt: e.target.value }))}
           placeholder="Optional system prompt…"
         />
       </div>
-      <button style={s.btn()} onClick={apply} disabled={busy}>
+      <button style={s.btn()} onClick={() => apply(params)} disabled={busy}>
         {busy ? 'Saving…' : 'Save params'}
       </button>
       {takesEffectOnNextStart && <span style={s.refreshNote}>Saved. Takes effect on next start.</span>}

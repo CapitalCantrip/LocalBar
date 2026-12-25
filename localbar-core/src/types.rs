@@ -47,6 +47,12 @@ pub struct ParamValues {
     pub system_prompt: Option<String>,
 }
 
+impl ParamValues {
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty() && self.system_prompt.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[cfg_attr(feature = "ts", ts(export))]
@@ -164,9 +170,15 @@ pub struct ServerInstanceConfig {
     pub was_running_when_quit: bool,
     #[serde(default)]
     pub model_search_path_override: Option<String>,
+    #[serde(default)]
+    pub params_saved: bool,
 }
 
 impl ServerInstanceConfig {
+    pub fn has_saved_params(&self) -> bool {
+        self.params_saved || !self.instance_params.is_empty()
+    }
+
     pub fn new(
         name: impl Into<String>,
         server_type: ServerType,
@@ -187,6 +199,7 @@ impl ServerInstanceConfig {
             start_on_launch: false,
             was_running_when_quit: false,
             model_search_path_override: None,
+            params_saved: false,
         }
     }
 }

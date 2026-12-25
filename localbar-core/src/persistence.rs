@@ -188,7 +188,7 @@ struct StorageFile {
     #[serde(default)]
     profiles: Vec<NamedProfile>,
     #[serde(default)]
-    model_memory: HashMap<ModelMemoryKey, ModelMemory>,
+    remembered_models: Vec<ModelMemory>,
     #[serde(default)]
     discovery: DiscoveryConfig,
     #[serde(default)]
@@ -244,12 +244,13 @@ impl Persistence for FilePersistence {
     }
 
     fn load_model_memory(&self) -> Result<HashMap<ModelMemoryKey, ModelMemory>, String> {
-        Ok(self.read()?.model_memory)
+        Ok(self.read()?.remembered_models.into_iter().map(|entry| (entry.key(), entry)).collect())
     }
 
     fn upsert_model_memory(&mut self, entry: ModelMemory) -> Result<(), String> {
         let mut file = self.read()?;
-        file.model_memory.insert(entry.key(), entry);
+        file.remembered_models.retain(|other| other.key() != entry.key());
+        file.remembered_models.push(entry);
         self.write(&file)
     }
 
@@ -297,7 +298,7 @@ impl Persistence for FilePersistence {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{NamedProfile, ParamValues, ServerInstanceConfig, ServerType};
+    use crate::types::{CanonicalParam, NamedProfile, ParamValue, ParamValues, ServerInstanceConfig, ServerType};
     use crate::update_check::UpdateCheckOutcome;
     use uuid::Uuid;
 
@@ -549,5 +550,53 @@ mod tests {
         assert_eq!(p.load_last_update_outcome().unwrap(), None);
         p.save_last_update_outcome(&UpdateCheckOutcome::UpToDate).unwrap();
         assert_eq!(p.load_last_update_outcome().unwrap(), Some(UpdateCheckOutcome::UpToDate));
+    }
+
+    fn remembered(model_key: &str, restart_secs: f64) -> ModelMemory {
+        let mut entry = ModelMemory::new(ServerType::MlxLm, model_key);
+        entry.last_used_params.values.insert(CanonicalParam::Temperature, ParamValue::Double(0.3));
+        entry.last_used_params.system_prompt = Some("be brief".into());
+        entry.restart_duration_samples = vec![restart_secs];
+        entry
+    }
+
+    #[test]
+    fn model_memory_saved_to_a_file_is_read_back_equal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STATE_FILE_NAME);
+        let mut p = FilePersistence::new(path.clone());
+        p.save_instances(&[ollama_config()]).unwrap();
+        for entry in [remembered("a", 1.0), remembered("b", 2.0), remembered("a", 3.0)] {
+            p.upsert_model_memory(entry).unwrap();
+        }
+        let expected = [remembered("a", 3.0), remembered("b", 2.0)].map(|entry| (entry.key(), entry));
+        let reopened = FilePersistence::new(path);
+        assert_eq!(reopened.read().unwrap().remembered_models.len(), expected.len());
+        assert_eq!(reopened.load_model_memory().unwrap(), HashMap::from(expected));
+        assert_eq!(reopened.load_instances().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_state_file_written_before_model_memory_could_be_saved_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STATE_FILE_NAME);
+        let mut instance = serde_json::to_value(ollama_config()).unwrap();
+        instance.as_object_mut().unwrap().remove("params_saved").expect("the field must exist to be left out");
+        let old = serde_json::json!({"instances":[instance],"profiles":[],"model_memory":{},"discovery":{},"settings":{}});
+        std::fs::write(&path, old.to_string()).unwrap();
+        let mut p = FilePersistence::new(path);
+        assert!(!p.load_instances().unwrap()[0].params_saved);
+        assert!(p.load_model_memory().unwrap().is_empty());
+        p.upsert_model_memory(remembered("a", 1.0)).unwrap();
+        assert_eq!(p.load_model_memory().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_older_localbar_can_still_read_a_file_that_holds_model_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STATE_FILE_NAME);
+        FilePersistence::new(path.clone()).upsert_model_memory(remembered("a", 1.0)).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(json.get("model_memory"), None);
     }
 }

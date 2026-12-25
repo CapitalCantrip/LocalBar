@@ -82,14 +82,18 @@ pub fn set_instance_params(
     params: ParamValues,
     driver: &dyn ServerDriver,
 ) -> Result<ParamsSaved, String> {
-    registry.update_config(id, |c| c.instance_params = params)?;
+    registry.update_config(id, |c| {
+        c.instance_params = params;
+        c.params_saved = true;
+    })?;
+    registry.save()?;
     ensure_managed_model(registry, id, driver)?;
     let config = registry.get_config(id).ok_or_else(|| format!("set_instance_params: no instance {id}"))?;
     let active = registry.get_phase(id).is_some_and(InstancePhase::is_active);
     Ok(ParamsSaved { takes_effect_on_next_start: active && reads_params_only_at_launch(config.server_type) })
 }
 
-fn reads_params_only_at_launch(server_type: ServerType) -> bool {
+pub(crate) fn reads_params_only_at_launch(server_type: ServerType) -> bool {
     server_type == ServerType::MlxLm
 }
 
@@ -426,7 +430,7 @@ mod tests {
     }
 
     #[test]
-    fn ensure_managed_model_includes_memory_params_in_modelfile() {
+    fn a_remembered_param_never_reaches_an_ollama_modelfile() {
         let mut reg = make_registry();
         let mut cfg = ollama_config("o");
         cfg.selected_model_key = Some("llama3:8b".into());
@@ -440,7 +444,8 @@ mod tests {
         ensure_managed_model(&mut reg, id, &driver).unwrap();
 
         let calls = driver.managed_config_calls.lock().unwrap();
-        assert_eq!(calls.len(), 1);
+        let modelfile = &calls.last().expect("a Modelfile must be baked").1;
+        assert!(!modelfile.contains("temperature 0.42"), "Modelfile was:\n{modelfile}");
     }
 
     #[test]

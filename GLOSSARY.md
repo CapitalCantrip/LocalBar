@@ -50,7 +50,7 @@ _Avoid_: parameter set, config snapshot
 **Instance params**: The ParamValues the user has saved on one instance. They belong to the instance, not the model, so two instances running the same model can be tuned for different uses.
 _Avoid_: instance settings, saved params
 
-**Effective params**: The ParamValues an instance actually runs with: driver defaults, overlaid by the selected model's ModelMemory, then the instance params, then the Active profile.
+**Effective params**: The ParamValues an instance actually runs with: driver defaults, overlaid by the instance params, or, on mlx-lm, by the selected model's ModelMemory if the instance has none saved, then the Active profile.
 _Avoid_: resolved params, current params
 
 **Profile**: A named, saved snapshot of ParamValues that can be applied to an instance. Profiles are global (not tied to one instance) and optionally scoped to a server type.
@@ -58,7 +58,7 @@ _Avoid_: preset, template, configuration
 
 **Active profile**: The profile currently applied to an instance. When a profile is active, its ParamValues override the instance's own params for the purpose of Modelfile baking and inference.
 
-**Auto-memory**: The default mode when no profile is active. LocalBar remembers the last-used ParamValues per model (via ModelMemory) and restores them automatically on next use.
+**Auto-memory**: The default mode when no profile is active. LocalBar remembers the last-used ParamValues per model (via ModelMemory) and gives them to an instance that has no saved params of its own. mlx-lm only. Runs with an Active profile are not remembered.
 _Avoid_: default params, remembered params
 
 **ModelMemory**: A persisted record of the last-used ParamValues and restart-duration samples for a given model key. Drives auto-memory and adaptive timing estimates.
