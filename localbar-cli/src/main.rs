@@ -17,6 +17,9 @@ use localbar_core::manager::{InstanceManager, InstanceSnapshot, ManagerParts, St
 use localbar_core::persistence::{default_data_dir, ReadOnlyPersistence, STATE_FILE_NAME};
 use localbar_core::registry::InstanceRegistry;
 
+const LOADING_LIMIT: &str =
+    "While it loads, `localbar status` shows it as Stopped and `localbar stop` can't reach it; don't start it again.";
+
 #[derive(Parser)]
 #[command(name = "localbar", version, about = "Start, stop and check your local LLM servers")]
 struct Cli {
@@ -94,7 +97,11 @@ fn start(manager: &InstanceManager, wanted: &str) -> Result<String, String> {
     let name = &instance.name;
     Ok(match manager.start(instance.id)? {
         StartOutcome::Launched { pid, log_file } => {
-            format!("Started \"{name}\" on port {} (PID {pid}).\nLog: {}", instance.port, log_file.display())
+            format!(
+                "Launched \"{name}\" on port {} (PID {pid}). {LOADING_LIMIT}\nLog: {}",
+                instance.port,
+                log_file.display()
+            )
         }
         StartOutcome::AlreadyStarting => format!("\"{name}\" is already starting."),
         StartOutcome::AlreadyRunning { pid: Some(pid) } => format!("\"{name}\" is already running (PID {pid})."),
@@ -106,6 +113,9 @@ fn stop(manager: &InstanceManager, wanted: &str) -> Result<String, String> {
     let instance = find(manager, wanted)?;
     Ok(match manager.stop(instance.id)? {
         StopOutcome::Stopped => format!("Stopped \"{}\".", instance.name),
-        StopOutcome::NotRunning => format!("\"{}\" isn't running.", instance.name),
+        StopOutcome::NotRunning => format!(
+            "Nothing to stop: no server for \"{}\" is listening on port {}. If you just started it, it may still be loading; try again once `localbar status` shows Running.",
+            instance.name, instance.port
+        ),
     })
 }

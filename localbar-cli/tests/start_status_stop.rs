@@ -13,11 +13,13 @@ use localbar_core::types::{ServerInstanceConfig, ServerType};
 
 const FAKE_SERVER_SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_mlx_server.rs");
 const RUNNING_WAIT: Duration = Duration::from_secs(20);
+const SLOW_LOADING_MS: &str = "3000";
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 struct Bench {
     folder: tempfile::TempDir,
     config: ServerInstanceConfig,
+    loading_ms: &'static str,
 }
 
 impl Drop for Bench {
@@ -46,16 +48,26 @@ fn build_fake_server(folder: &Path) -> PathBuf {
 
 impl Bench {
     fn new() -> Self {
+        Self::loading_for("0")
+    }
+
+    fn loading_for(loading_ms: &'static str) -> Self {
         let folder = tempfile::tempdir().unwrap();
         let server = build_fake_server(folder.path());
         let mut config = ServerInstanceConfig::new("Fake", ServerType::MlxLm, free_port(), server.to_str().unwrap());
         config.selected_model_key = Some("fake-model".into());
         FilePersistence::new(folder.path().join(STATE_FILE_NAME)).save_instances(std::slice::from_ref(&config)).unwrap();
-        Self { folder, config }
+        Self { folder, config, loading_ms }
     }
 
     fn localbar(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_localbar")).arg("--data-dir").arg(self.folder.path()).args(args).output().unwrap()
+        Command::new(env!("CARGO_BIN_EXE_localbar"))
+            .env("FAKE_SERVER_LOADING_MS", self.loading_ms)
+            .arg("--data-dir")
+            .arg(self.folder.path())
+            .args(args)
+            .output()
+            .unwrap()
     }
 
     fn succeeds(&self, args: &[&str]) -> String {
@@ -98,8 +110,19 @@ fn a_server_is_started_seen_and_stopped_by_separate_commands() {
     bench.succeeds(&["stop", &bench.config.id.to_string()]);
     assert!(!OsProcessHost.alive(pid));
     bench.status_until("Stopped");
-    assert!(bench.succeeds(&["stop", "Fake"]).contains("isn't running"));
+    assert!(bench.succeeds(&["stop", "Fake"]).contains("Nothing to stop"));
     assert_eq!(bench.state_file(), state_before);
+}
+
+#[test]
+fn stopping_a_server_that_is_still_loading_says_it_may_be_loading() {
+    let bench = Bench::loading_for(SLOW_LOADING_MS);
+    let started = bench.succeeds(&["start", "Fake"]);
+    let stopped = bench.succeeds(&["stop", "Fake"]);
+    bench.status_until("Running");
+    assert!(started.contains("don't start it again"), "{started}");
+    assert!(stopped.contains("may still be loading"), "{stopped}");
+    assert!(bench.succeeds(&["stop", "Fake"]).contains("Stopped"));
 }
 
 #[test]
