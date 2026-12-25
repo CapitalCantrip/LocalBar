@@ -55,8 +55,7 @@ impl LaunchNotes {
     }
 
     pub fn read(&self, id: Uuid) -> Option<LaunchNote> {
-        let text = std::fs::read(self.path(id)).ok()?;
-        serde_json::from_slice(&text).ok().filter(|note: &LaunchNote| note.instance_id == id)
+        parse(&std::fs::read(self.path(id)).ok()?, id)
     }
 
     pub fn write_new(&self, note: &LaunchNote, held: &HeldPorts) -> Result<(), String> {
@@ -67,7 +66,11 @@ impl LaunchNotes {
     }
 
     pub fn delete(&self, id: Uuid, held: &HeldPorts) -> Result<(), String> {
-        if let Some(note) = self.read(id) {
+        let text = match std::fs::read(self.path(id)) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            text => text.unwrap_or_default(),
+        };
+        if let Some(note) = parse(&text, id) {
             require(held, note.port)?;
         }
         match std::fs::remove_file(self.path(id)) {
@@ -79,6 +82,10 @@ impl LaunchNotes {
     fn path(&self, id: Uuid) -> PathBuf {
         self.folder.join(id.to_string()).with_extension(NOTE_EXTENSION)
     }
+}
+
+fn parse(text: &[u8], id: Uuid) -> Option<LaunchNote> {
+    serde_json::from_slice(text).ok().filter(|note: &LaunchNote| note.instance_id == id)
 }
 
 fn require(held: &HeldPorts, port: u16) -> Result<(), String> {
@@ -117,5 +124,17 @@ mod tests {
         assert_eq!(notes.read(note.instance_id), None);
         notes.write_new(&note, &hold(8080)).unwrap();
         assert_eq!(notes.read(note.instance_id), Some(note));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleting_when_there_was_no_note_to_read_removes_nothing() {
+        let folder = tempfile::tempdir().unwrap();
+        let notes = LaunchNotes::new(folder.path().to_path_buf());
+        let id = Uuid::new_v4();
+        std::os::unix::fs::symlink("nowhere", notes.path(id)).unwrap();
+        let held = HeldPorts::wait_for(&folder.path().join("locks"), vec![]).unwrap();
+        assert_eq!(notes.delete(id, &held), Ok(()));
+        assert!(notes.path(id).is_symlink());
     }
 }
