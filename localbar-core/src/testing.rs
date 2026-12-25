@@ -1,9 +1,13 @@
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
 use crate::driver::{HealthStatus, LaunchPlan, ServerDriver, ShutdownPlan};
 use crate::drivers::ollama::generate_modelfile;
+use crate::host::{ProcessHost, SpawnError, SpawnSpec};
+use crate::manager::Clock;
 use crate::types::{
     CanonicalParam, ModelRef, ParamDescriptor, ParamValue, ParamValues, ServerInstanceConfig,
     ServerType,
@@ -184,6 +188,126 @@ impl ServerDriver for MockDriver {
         tag: &str,
     ) -> Result<(), String> {
         self.delete_config_calls.lock().unwrap().push(tag.to_string());
+        Ok(())
+    }
+}
+
+pub struct HandClock {
+    now: Mutex<Instant>,
+}
+
+impl Default for HandClock {
+    fn default() -> Self {
+        Self { now: Mutex::new(Instant::now()) }
+    }
+}
+
+impl HandClock {
+    pub fn advance(&self, by: Duration) {
+        *self.now.lock().unwrap() += by;
+    }
+}
+
+impl Clock for HandClock {
+    fn now(&self) -> Instant {
+        *self.now.lock().unwrap()
+    }
+}
+
+const FIRST_FAKE_PID: u32 = 1000;
+
+#[derive(Default)]
+struct FakeProcesses {
+    running: HashMap<u32, String>,
+    listeners: HashMap<u16, u32>,
+    spawned: Vec<SpawnSpec>,
+    stopped: Vec<u32>,
+    next_spawn_error: Option<SpawnError>,
+    unstoppable: bool,
+}
+
+#[derive(Default)]
+pub struct FakeProcessHost {
+    processes: Mutex<FakeProcesses>,
+}
+
+impl FakeProcessHost {
+    pub fn add_process(&self, command_line: &str) -> u32 {
+        self.processes.lock().unwrap().add(command_line)
+    }
+
+    pub fn listen(&self, pid: u32, port: u16) {
+        self.processes.lock().unwrap().listeners.insert(port, pid);
+    }
+
+    pub fn exit(&self, pid: u32) {
+        self.processes.lock().unwrap().remove(pid);
+    }
+
+    pub fn fail_next_spawn(&self, error: SpawnError) {
+        self.processes.lock().unwrap().next_spawn_error = Some(error);
+    }
+
+    pub fn make_unstoppable(&self) {
+        self.processes.lock().unwrap().unstoppable = true;
+    }
+
+    pub fn spawned(&self) -> Vec<SpawnSpec> {
+        self.processes.lock().unwrap().spawned.clone()
+    }
+
+    pub fn stopped(&self) -> Vec<u32> {
+        self.processes.lock().unwrap().stopped.clone()
+    }
+}
+
+impl FakeProcesses {
+    fn add(&mut self, command_line: &str) -> u32 {
+        let pid = FIRST_FAKE_PID + (self.running.len() + self.spawned.len() + self.stopped.len()) as u32;
+        self.running.insert(pid, command_line.to_string());
+        pid
+    }
+
+    fn remove(&mut self, pid: u32) {
+        self.running.remove(&pid);
+        self.listeners.retain(|_, listener| *listener != pid);
+    }
+}
+
+impl ProcessHost for FakeProcessHost {
+    fn spawn_detached(&self, spec: &SpawnSpec) -> Result<u32, SpawnError> {
+        let mut processes = self.processes.lock().unwrap();
+        if let Some(error) = processes.next_spawn_error.take() {
+            return Err(error);
+        }
+        let pid = processes.add(&format!("{} {}", spec.program, spec.arguments.join(" ")));
+        processes.spawned.push(spec.clone());
+        Ok(pid)
+    }
+
+    fn alive(&self, pid: u32) -> bool {
+        self.processes.lock().unwrap().running.contains_key(&pid)
+    }
+
+    fn args(&self, pid: u32) -> Option<String> {
+        self.processes.lock().unwrap().running.get(&pid).cloned()
+    }
+
+    fn listener_on(&self, port: u16) -> Option<u32> {
+        self.processes.lock().unwrap().listeners.get(&port).copied()
+    }
+
+    fn port_is_open(&self, _host: &str, port: u16) -> bool {
+        self.listener_on(port).is_some()
+    }
+
+    fn stop(&self, pid: u32, _grace: Duration) -> Result<(), String> {
+        let mut processes = self.processes.lock().unwrap();
+        processes.stopped.push(pid);
+        if processes.unstoppable {
+            return Err(format!("process {pid} survived SIGKILL"));
+        }
+        processes.remove(pid);
         Ok(())
     }
 }
