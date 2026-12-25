@@ -2,7 +2,7 @@
 
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -69,6 +69,16 @@ fn processes_naming(folder: &Path) -> Vec<u32> {
         .filter(|line| line.contains(named))
         .filter_map(|line| line.split_whitespace().next()?.parse().ok())
         .collect()
+}
+
+fn heed_interrupts(command: &mut Command) {
+    // SAFETY: the closure runs in the forked child before exec and calls only signal(2), which is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        });
+    }
 }
 
 fn free_port() -> u16 {
@@ -204,6 +214,7 @@ impl Bench {
     }
 
     fn begin_through(&self, mut command: Command, args: &[&str]) -> Child {
+        heed_interrupts(&mut command);
         command
             .env("FAKE_SERVER_LOADING_MS", self.loading_ms)
             .env("FAKE_SERVER_LAUNCHES", self.launch_record())
