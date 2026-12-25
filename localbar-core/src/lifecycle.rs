@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::time::Duration;
 
 use uuid::Uuid;
@@ -15,7 +16,7 @@ pub struct Listener {
 }
 
 #[derive(Debug, Clone)]
-pub struct StartProbe {
+pub struct PortProbe {
     pub health: HealthStatus,
     pub port_open: bool,
     pub listener: Option<Listener>,
@@ -69,7 +70,7 @@ pub fn start(
     reg.record_start_time(id);
     let health = driver.health_check(&config);
     let port_open = health == HealthStatus::Healthy || port_is_open(&config.host, config.port);
-    let (plan, rest) = finish_start(reg, id, driver, &StartProbe { health, port_open, listener });
+    let (plan, rest) = finish_start(reg, id, driver, &PortProbe { health, port_open, listener });
     events.extend(rest);
     (plan, events)
 }
@@ -94,7 +95,7 @@ pub fn finish_start(
     reg: &mut InstanceRegistry,
     id: Uuid,
     driver: &dyn ServerDriver,
-    probe: &StartProbe,
+    probe: &PortProbe,
 ) -> (Option<LaunchPlan>, Vec<LifecycleEvent>) {
     let Some(config) = reg.get_config(id).cloned() else { return (None, vec![]) };
     if reg.get_phase(id) != Some(&InstancePhase::Starting) {
@@ -157,7 +158,7 @@ fn handle_port_conflict(
     (None, error_events(
         reg, id,
         InstanceErrorKind::PortConflict { port: config.port },
-        &format!("port {} is in use by another process", config.port),
+        &port_conflict_message(config.port, None),
     ))
 }
 
@@ -344,105 +345,194 @@ pub fn poll_adopted(reg: &mut InstanceRegistry, id: Uuid, health: bool) -> Vec<L
     }
 }
 
-pub fn observe_port(
-    reg: &mut InstanceRegistry,
-    id: Uuid,
-    healthy: bool,
-    recognised: Option<u32>,
-) -> Vec<LifecycleEvent> {
-    let Some(phase) = reg.get_phase(id).cloned() else { return vec![] };
-    if !port_decides_phase(&phase) {
-        return vec![];
-    }
-    match recognised {
-        Some(pid) => reg.set_adopted_pid(id, pid),
-        None => reg.clear_adopted_pid(id),
-    }
-    let serving = healthy || recognised.is_some();
-    match (serving, phase == InstancePhase::Running) {
-        (true, false) => phase_events(reg, id, InstancePhase::Running),
-        (false, true) => poll_adopted(reg, id, false),
-        _ => vec![],
-    }
-}
-
-pub fn observe_shared_port(
-    reg: &mut InstanceRegistry,
-    id: Uuid,
-    occupied: bool,
-    port: u16,
-    message: &str,
-) -> Vec<LifecycleEvent> {
-    if occupied {
-        return settle(reg, id, error_phase(InstanceErrorKind::PortConflict { port }, message));
-    }
-    match reg.get_phase(id) {
-        Some(InstancePhase::Running) => settle(reg, id, InstancePhase::Stopped),
-        Some(InstancePhase::Error(e)) if e.kind == (InstanceErrorKind::PortConflict { port }) => {
-            settle(reg, id, InstancePhase::Stopped)
-        }
-        _ => vec![],
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotedServer {
     pub pid: u32,
     pub launched_pid: u32,
-    pub healthy: bool,
+    pub port: u16,
     pub since_launch: Duration,
 }
 
-pub fn observe_noted_server(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoteSeen {
+    Nothing,
+    Exited { log_file: PathBuf },
+    Live(NotedServer),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListenerOwner {
+    ThisInstance,
+    AnotherInstance(String),
+    NoInstance,
+}
+
+#[derive(Debug, Clone)]
+pub struct Sighting {
+    pub note: NoteSeen,
+    pub note_changed_elsewhere: bool,
+    pub port: PortProbe,
+    pub owner: ListenerOwner,
+}
+
+pub fn observe(
     reg: &mut InstanceRegistry,
     id: Uuid,
     driver: &dyn ServerDriver,
-    server: NotedServer,
+    seen: &Sighting,
 ) -> Vec<LifecycleEvent> {
-    let was_starting = reg.get_phase(id) == Some(&InstancePhase::Starting);
-    let target = noted_phase(server);
-    let still_starting = target == InstancePhase::Starting;
-    reg.set_adopted_pid(id, server.pid);
-    let mut events = settle(reg, id, target);
-    let loaded_here = !still_starting && reg.finish_loading(id, server.launched_pid);
-    if server.healthy && was_starting && loaded_here {
-        events.extend(persist_startup_metrics(reg, id, driver, server.since_launch));
+    if seen.note_changed_elsewhere {
+        accept_new_evidence(reg, id);
     }
+    let Some(phase) = reg.get_phase(id).cloned() else { return vec![] };
+    let target = phase_seen(reg, id, driver, seen);
+    let healthy = target == InstancePhase::Running && seen.port.health == HealthStatus::Healthy;
+    if !refresh_decides(reg, id, &phase, healthy) {
+        return vec![];
+    }
+    remember_pid(reg, id, driver, seen);
+    if phase == InstancePhase::Running && target == InstancePhase::Stopped && server_vanished(driver, seen) {
+        return poll_adopted(reg, id, false);
+    }
+    let mut events = settle(reg, id, &phase, &target);
+    events.extend(finish_noted_start(reg, id, driver, seen, &phase, &target));
     events
 }
 
-fn noted_phase(server: NotedServer) -> InstancePhase {
-    if server.healthy {
-        return InstancePhase::Running;
+pub fn accept_new_evidence(reg: &mut InstanceRegistry, id: Uuid) {
+    if let Some(error @ InstancePhase::Error(_)) = reg.get_phase(id).cloned() {
+        reg.set_observed_phase(id, error);
     }
-    if server.since_launch < STARTUP_TIMEOUT {
+}
+
+fn refresh_decides(reg: &InstanceRegistry, id: Uuid, phase: &InstancePhase, healthy: bool) -> bool {
+    match phase {
+        InstancePhase::Stopping | InstancePhase::SwitchingModel => false,
+        InstancePhase::Error(_) if reg.phase_was_observed(id) => true,
+        InstancePhase::Error(e) => healthy && e.kind != InstanceErrorKind::StopFailed,
+        InstancePhase::Stopped | InstancePhase::Starting | InstancePhase::Running => true,
+    }
+}
+
+fn phase_seen(reg: &InstanceRegistry, id: Uuid, driver: &dyn ServerDriver, seen: &Sighting) -> InstancePhase {
+    match &seen.note {
+        NoteSeen::Live(server) => noted_phase(server, seen),
+        NoteSeen::Exited { log_file } if nothing_of_its_own_listens(seen) => error_phase(
+            InstanceErrorKind::LaunchFailed,
+            &format!("the server exited unexpectedly. Log: {}", log_file.display()),
+        ),
+        NoteSeen::Exited { .. } | NoteSeen::Nothing => unnoted_phase(reg, id, driver, seen),
+    }
+}
+
+fn nothing_of_its_own_listens(seen: &Sighting) -> bool {
+    !seen.port.port_open || matches!(seen.owner, ListenerOwner::AnotherInstance(_))
+}
+
+fn noted_phase(server: &NotedServer, seen: &Sighting) -> InstancePhase {
+    let holder = match &seen.owner {
+        ListenerOwner::ThisInstance if seen.port.health == HealthStatus::Healthy => return InstancePhase::Running,
+        ListenerOwner::ThisInstance => return unanswered_phase(server.since_launch),
+        ListenerOwner::NoInstance if !seen.port.port_open => return unanswered_phase(server.since_launch),
+        ListenerOwner::NoInstance => None,
+        ListenerOwner::AnotherInstance(name) => Some(name.as_str()),
+    };
+    let message = port_conflict_message(server.port, holder);
+    error_phase(InstanceErrorKind::PortConflict { port: server.port }, &message)
+}
+
+fn unanswered_phase(since_launch: Duration) -> InstancePhase {
+    if since_launch < STARTUP_TIMEOUT {
         return InstancePhase::Starting;
     }
     error_phase(InstanceErrorKind::HealthCheckFailed, &timeout_message("startup"))
+}
+
+fn unnoted_phase(reg: &InstanceRegistry, id: Uuid, driver: &dyn ServerDriver, seen: &Sighting) -> InstancePhase {
+    if matches!(seen.owner, ListenerOwner::AnotherInstance(_)) || !serves(driver, &seen.port) {
+        return InstancePhase::Stopped;
+    }
+    shared_port_error(reg, id).unwrap_or(InstancePhase::Running)
+}
+
+fn server_vanished(driver: &dyn ServerDriver, seen: &Sighting) -> bool {
+    !seen.note_changed_elsewhere && (!driver.manages_lifecycle() || !seen.port.port_open)
+}
+
+pub fn serves(driver: &dyn ServerDriver, port: &PortProbe) -> bool {
+    let recognised = driver.manages_lifecycle() && recognised_pid(driver, port.listener.as_ref()).is_some();
+    recognised || port.health == HealthStatus::Healthy
+}
+
+fn remember_pid(reg: &mut InstanceRegistry, id: Uuid, driver: &dyn ServerDriver, seen: &Sighting) {
+    let listener = seen.port.listener.as_ref();
+    let pid = match (&seen.note, &seen.owner) {
+        (NoteSeen::Live(_), ListenerOwner::ThisInstance) => listener.map(|l| l.pid),
+        (NoteSeen::Live(server), _) => Some(server.pid),
+        _ => recognised_pid(driver, listener),
+    };
+    match pid {
+        Some(pid) => reg.set_adopted_pid(id, pid),
+        None => reg.clear_adopted_pid(id),
+    }
+}
+
+fn finish_noted_start(
+    reg: &mut InstanceRegistry,
+    id: Uuid,
+    driver: &dyn ServerDriver,
+    seen: &Sighting,
+    before: &InstancePhase,
+    now: &InstancePhase,
+) -> Option<LifecycleEvent> {
+    let NoteSeen::Live(server) = &seen.note else { return None };
+    let loaded_here = *now != InstancePhase::Starting && reg.finish_loading(id, server.launched_pid);
+    if !loaded_here || (before, now) != (&InstancePhase::Starting, &InstancePhase::Running) {
+        return None;
+    }
+    persist_startup_metrics(reg, id, driver, server.since_launch)
 }
 
 fn timeout_message(timed_out: &str) -> String {
     format!("{timed_out} timed out after {} s", STARTUP_TIMEOUT.as_secs())
 }
 
-pub fn observe_exited_server(reg: &mut InstanceRegistry, id: Uuid) -> Vec<LifecycleEvent> {
-    reg.clear_adopted_pid(id);
-    settle(reg, id, error_phase(InstanceErrorKind::LaunchFailed, "process exited unexpectedly"))
-}
-
-pub fn observe_no_server(reg: &mut InstanceRegistry, id: Uuid) -> Vec<LifecycleEvent> {
-    reg.clear_adopted_pid(id);
-    match reg.get_phase(id) {
-        Some(InstancePhase::Running | InstancePhase::Starting) => settle(reg, id, InstancePhase::Stopped),
-        _ => vec![],
+pub fn port_conflict_message(port: u16, holder: Option<&str>) -> String {
+    match holder {
+        Some(name) => format!("port {port} is in use by \"{name}\""),
+        None => format!("port {port} is in use by another process"),
     }
 }
 
-pub fn forget_vanished_start(reg: &mut InstanceRegistry, id: Uuid) -> Vec<LifecycleEvent> {
-    match reg.get_phase(id) {
-        Some(InstancePhase::Starting) => settle(reg, id, InstancePhase::Stopped),
-        _ => vec![],
-    }
+pub fn shared_port_message(reg: &InstanceRegistry, id: Uuid) -> Option<String> {
+    let config = reg.get_config(id)?;
+    let server = match config.server_type {
+        ServerType::MlxLm => "mlx-lm",
+        ServerType::Ollama => "Ollama",
+        ServerType::External => return None,
+    };
+    let port = config.port;
+    let sharing = reg.all_configs().filter(|c| c.port == port && c.server_type == config.server_type);
+    let names: Vec<String> = sharing.map(|c| format!("\"{}\"", c.name)).collect();
+    let users = match names.as_slice() {
+        [] | [_] => return None,
+        [one, other] => format!("{one} and {other} both"),
+        [others @ .., last] => format!("{} and {last} all", others.join(", ")),
+    };
+    Some(format!(
+        "Port {port} is taken. An {server} server is already running on this port, but {users} use it, so LocalBar can't tell which one it belongs to. Stop that server where you started it, or give each instance its own port."
+    ))
+}
+
+fn shared_port_error(reg: &InstanceRegistry, id: Uuid) -> Option<InstancePhase> {
+    let port = reg.get_config(id)?.port;
+    shared_port_message(reg, id).map(|message| error_phase(InstanceErrorKind::PortConflict { port }, &message))
+}
+
+pub fn refuse_start_on_shared_port(reg: &mut InstanceRegistry, id: Uuid) -> Vec<LifecycleEvent> {
+    let Some(error) = shared_port_error(reg, id) else { return vec![] };
+    reg.set_observed_phase(id, error.clone());
+    vec![LifecycleEvent::PhaseChanged(id, error)]
 }
 
 pub fn forget_lost_server(reg: &mut InstanceRegistry, id: Uuid) {
@@ -453,31 +543,21 @@ pub fn forget_lost_server(reg: &mut InstanceRegistry, id: Uuid) {
     }
 }
 
-pub fn forget_failed_stop(reg: &mut InstanceRegistry, id: Uuid) {
-    if matches!(reg.get_phase(id), Some(InstancePhase::Error(e)) if e.kind == InstanceErrorKind::StopFailed) {
-        reg.set_phase(id, InstancePhase::Stopped).ok();
+fn settle(
+    reg: &mut InstanceRegistry,
+    id: Uuid,
+    before: &InstancePhase,
+    target: &InstancePhase,
+) -> Vec<LifecycleEvent> {
+    reg.set_observed_phase(id, target.clone());
+    if before == target {
+        return vec![];
     }
-}
-
-fn settle(reg: &mut InstanceRegistry, id: Uuid, target: InstancePhase) -> Vec<LifecycleEvent> {
-    match reg.get_phase(id) {
-        Some(phase) if *phase != target && (*phase == InstancePhase::Starting || port_decides_phase(phase)) => {
-            phase_events(reg, id, target)
-        }
-        _ => vec![],
-    }
+    vec![LifecycleEvent::PhaseChanged(id, target.clone())]
 }
 
 fn error_phase(kind: InstanceErrorKind, message: &str) -> InstancePhase {
     InstancePhase::Error(InstanceError { kind, message: message.to_string() })
-}
-
-fn port_decides_phase(phase: &InstancePhase) -> bool {
-    match phase {
-        InstancePhase::Stopped | InstancePhase::Running => true,
-        InstancePhase::Error(e) => e.kind != InstanceErrorKind::StopFailed,
-        InstancePhase::Starting | InstancePhase::Stopping | InstancePhase::SwitchingModel => false,
-    }
 }
 
 pub fn finish_stop<T>(reg: &mut InstanceRegistry, id: Uuid, result: &Result<T, String>) -> Vec<LifecycleEvent> {
@@ -602,7 +682,7 @@ mod tests {
     use super::{
         adopt, adopt_health_warning, effective_params, adopted_poll_continues, displayed_pid, finish_stop, finish_warm_load, poll_adopted,
         poll_once, reconnect_notice, finish_start, start, stop, stop_outcome, switch_model, InstancePid, LifecycleEvent, Listener, PollContext,
-        PollOutcome, StartProbe, StopKill, SwitchPlan, STARTUP_TIMEOUT,
+        PollOutcome, PortProbe, StopKill, SwitchPlan, STARTUP_TIMEOUT,
     };
     use crate::driver::HealthStatus;
 
@@ -647,7 +727,7 @@ mod tests {
         let id = config.id;
         reg.add_instance(config);
         let driver = MockDriver::new_unhealthy(ServerType::Ollama);
-        let probe = StartProbe { health: HealthStatus::Unreachable, port_open: false, listener: None };
+        let probe = PortProbe { health: HealthStatus::Unreachable, port_open: false, listener: None };
         let (plan, events) = finish_start(&mut reg, id, &driver, &probe);
         assert!(plan.is_none() && events.is_empty());
         assert_eq!(reg.get_phase(id), Some(&InstancePhase::Stopped));

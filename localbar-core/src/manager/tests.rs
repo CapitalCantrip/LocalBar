@@ -1,4 +1,5 @@
 mod launch_notes;
+mod refresh;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -24,8 +25,10 @@ struct Bench {
     recognises: Arc<Mutex<bool>>,
     events: Arc<Mutex<Vec<InstancePhase>>>,
     during_event: Interruption,
+    during_health_check: HealthCheckHook,
 }
 
+type HealthCheckHook = Arc<Mutex<Arc<dyn Fn() + Send + Sync>>>;
 type Interruption = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
 fn instance(name: &str, server_type: ServerType, port: u16) -> ServerInstanceConfig {
@@ -34,12 +37,17 @@ fn instance(name: &str, server_type: ServerType, port: u16) -> ServerInstanceCon
     config
 }
 
-fn mock_drivers(health: Arc<Mutex<HealthStatus>>, recognises: Arc<Mutex<bool>>) -> DriverFactory {
+fn mock_drivers(
+    health: Arc<Mutex<HealthStatus>>,
+    recognises: Arc<Mutex<bool>>,
+    during_health_check: HealthCheckHook,
+) -> DriverFactory {
     Arc::new(move |_, config| {
         Box::new(MockDriver {
             health_status: health.lock().unwrap().clone(),
             recognises_process: *recognises.lock().unwrap(),
             manages_lifecycle: config.server_type != ServerType::External,
+            during_health_check: during_health_check.lock().unwrap().clone(),
             ..MockDriver::new(config.server_type)
         })
     })
@@ -58,6 +66,11 @@ fn phase_recorder(phases: Arc<Mutex<Vec<InstancePhase>>>, interruption: Interrup
 }
 
 fn bench_with(persistence: Box<dyn Persistence>, configs: &[ServerInstanceConfig]) -> Bench {
+    bench_over(registry_of(persistence, configs))
+}
+
+fn bench_over(registry: InstanceRegistry) -> Bench {
+    let configs = registry.all_configs().cloned().collect();
     let data = tempfile::tempdir().unwrap();
     let host = Arc::new(FakeProcessHost::default());
     let clock = Arc::new(HandClock::default());
@@ -65,15 +78,16 @@ fn bench_with(persistence: Box<dyn Persistence>, configs: &[ServerInstanceConfig
     let recognises = Arc::new(Mutex::new(true));
     let events = Arc::new(Mutex::new(Vec::new()));
     let during_event = Interruption::default();
+    let during_health_check: HealthCheckHook = Arc::new(Mutex::new(Arc::new(|| {})));
     let manager = Arc::new(InstanceManager::new(ManagerParts {
-        registry: registry_of(persistence, configs),
+        registry,
         host: host.clone(),
-        drivers: mock_drivers(health.clone(), recognises.clone()),
+        drivers: mock_drivers(health.clone(), recognises.clone(), during_health_check.clone()),
         clock: clock.clone(),
         events: phase_recorder(events.clone(), during_event.clone()),
         data_dir: data.path().to_path_buf(),
     }));
-    Bench { manager, configs: configs.to_vec(), data, host, clock, health, recognises, events, during_event }
+    Bench { manager, configs, data, host, clock, health, recognises, events, during_event, during_health_check }
 }
 
 fn registry_of(persistence: Box<dyn Persistence>, configs: &[ServerInstanceConfig]) -> InstanceRegistry {
@@ -129,7 +143,7 @@ impl Bench {
         Arc::new(InstanceManager::new(ManagerParts {
             registry: registry_of(persistence, configs),
             host: self.host.clone(),
-            drivers: mock_drivers(self.health.clone(), self.recognises.clone()),
+            drivers: mock_drivers(self.health.clone(), self.recognises.clone(), self.during_health_check.clone()),
             clock: self.clock.clone(),
             events: Arc::new(|_| {}),
             data_dir: self.data.path().to_path_buf(),

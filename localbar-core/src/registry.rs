@@ -10,6 +10,7 @@ use crate::types::{AppSettings, DiscoveryConfig, InstancePhase, ModelMemory, Mod
 pub struct InstanceRecord {
     pub config: ServerInstanceConfig,
     pub phase: InstancePhase,
+    observed: bool,
 }
 
 struct Launch {
@@ -46,7 +47,7 @@ impl InstanceRegistry {
 
     pub fn add_instance(&mut self, config: ServerInstanceConfig) -> Uuid {
         let id = config.id;
-        self.instances.push(InstanceRecord { config, phase: InstancePhase::Stopped });
+        self.instances.push(InstanceRecord { config, phase: InstancePhase::Stopped, observed: false });
         id
     }
 
@@ -61,9 +62,20 @@ impl InstanceRegistry {
 
     pub fn set_phase(&mut self, id: Uuid, phase: InstancePhase) -> Result<(), String> {
         match self.instances.iter_mut().find(|r| r.config.id == id) {
-            Some(r) => { r.phase = phase; Ok(()) }
+            Some(r) => { r.phase = phase; r.observed = false; Ok(()) }
             None => Err(format!("set_phase: no instance with id {id}")),
         }
+    }
+
+    pub(crate) fn set_observed_phase(&mut self, id: Uuid, phase: InstancePhase) {
+        if let Some(r) = self.instances.iter_mut().find(|r| r.config.id == id) {
+            r.phase = phase;
+            r.observed = true;
+        }
+    }
+
+    pub(crate) fn phase_was_observed(&self, id: Uuid) -> bool {
+        self.instances.iter().any(|r| r.config.id == id && r.observed)
     }
 
     pub fn get_phase(&self, id: Uuid) -> Option<&InstancePhase> {
@@ -118,7 +130,7 @@ impl InstanceRegistry {
         let configs = self.persistence.load_instances()?;
         self.instances = configs
             .into_iter()
-            .map(|config| InstanceRecord { phase: InstancePhase::Stopped, config })
+            .map(|config| InstanceRecord { phase: InstancePhase::Stopped, config, observed: false })
             .collect();
         Ok(())
     }

@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use uuid::Uuid;
@@ -23,6 +23,7 @@ pub struct MockDriver {
     pub managed_config_calls: Arc<Mutex<Vec<(String, String)>>>,
     pub delete_config_calls: Arc<Mutex<Vec<String>>>,
     pub launch_params: Arc<Mutex<Vec<ParamValues>>>,
+    pub during_health_check: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl MockDriver {
@@ -37,6 +38,7 @@ impl MockDriver {
             managed_config_calls: Arc::new(Mutex::new(Vec::new())),
             delete_config_calls: Arc::new(Mutex::new(Vec::new())),
             launch_params: Arc::new(Mutex::new(Vec::new())),
+            during_health_check: Arc::new(|| {}),
         }
     }
 
@@ -132,6 +134,7 @@ impl ServerDriver for MockDriver {
     }
 
     fn health_check(&self, _config: &ServerInstanceConfig) -> HealthStatus {
+        (self.during_health_check)();
         self.health_status.clone()
     }
 
@@ -215,6 +218,7 @@ impl Clock for HandClock {
 }
 
 const FIRST_FAKE_PID: u32 = 1000;
+const THIS_MACHINE: &str = "127.0.0.1";
 
 struct FakeProcess {
     command_line: String,
@@ -226,6 +230,7 @@ struct FakeProcess {
 struct FakeProcesses {
     running: HashMap<u32, FakeProcess>,
     listeners: HashMap<u16, u32>,
+    ports_with_no_visible_owner: HashSet<u16>,
     spawned: Vec<SpawnSpec>,
     stopped: Vec<u32>,
     stopped_groups: Vec<u32>,
@@ -243,6 +248,7 @@ pub struct FakeProcessHost {
     during_spawn: Interruption,
     during_stop: Interruption,
     during_listener_lookup: Interruption,
+    during_probes: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 fn interrupt(interruption: &Interruption) {
@@ -281,6 +287,16 @@ impl FakeProcessHost {
         self.processes.lock().unwrap().listeners.insert(port, pid);
     }
 
+    pub fn open_with_no_visible_owner(&self, port: u16) {
+        self.processes.lock().unwrap().ports_with_no_visible_owner.insert(port);
+    }
+
+    pub fn close(&self, port: u16) {
+        let mut processes = self.processes.lock().unwrap();
+        processes.ports_with_no_visible_owner.remove(&port);
+        processes.listeners.remove(&port);
+    }
+
     pub fn exit(&self, pid: u32) {
         self.processes.lock().unwrap().remove(pid);
     }
@@ -301,8 +317,24 @@ impl FakeProcessHost {
         *self.during_listener_lookup.lock().unwrap() = Some(Box::new(action));
     }
 
+    pub fn during_every_probe(&self, action: impl Fn() + Send + Sync + 'static) {
+        *self.during_probes.lock().unwrap() = Some(Arc::new(action));
+    }
+
+    fn probed(&self) -> MutexGuard<'_, FakeProcesses> {
+        let action = self.during_probes.lock().unwrap().clone();
+        if let Some(action) = action {
+            action();
+        }
+        self.processes.lock().unwrap()
+    }
+
     pub fn make_unstoppable(&self) {
         self.processes.lock().unwrap().unstoppable = true;
+    }
+
+    pub fn make_stoppable(&self) {
+        self.processes.lock().unwrap().unstoppable = false;
     }
 
     pub fn spawned(&self) -> Vec<SpawnSpec> {
@@ -358,20 +390,22 @@ impl ProcessHost for FakeProcessHost {
     }
 
     fn alive(&self, pid: u32) -> bool {
-        self.processes.lock().unwrap().running.contains_key(&pid)
+        self.probed().running.contains_key(&pid)
     }
 
     fn args(&self, pid: u32) -> Option<String> {
-        self.processes.lock().unwrap().running.get(&pid).map(|p| p.command_line.clone())
+        self.probed().running.get(&pid).map(|p| p.command_line.clone())
     }
 
     fn listener_on(&self, port: u16) -> Option<u32> {
         interrupt(&self.during_listener_lookup);
-        self.processes.lock().unwrap().listeners.get(&port).copied()
+        self.probed().listeners.get(&port).copied()
     }
 
-    fn port_is_open(&self, _host: &str, port: u16) -> bool {
-        self.listener_on(port).is_some()
+    fn port_is_open(&self, host: &str, port: u16) -> bool {
+        let processes = self.probed();
+        let open_here = processes.listeners.contains_key(&port) || processes.ports_with_no_visible_owner.contains(&port);
+        host == THIS_MACHINE && open_here
     }
 
     fn stop(&self, pid: u32, _grace: Duration) -> Result<(), String> {
@@ -397,18 +431,18 @@ impl ProcessHost for FakeProcessHost {
     }
 
     fn process_group(&self, pid: u32) -> Result<u32, String> {
-        self.processes.lock().unwrap().find(pid).map(|process| process.group)
+        self.probed().find(pid).map(|process| process.group)
     }
 
     fn start_time(&self, pid: u32) -> Result<u64, String> {
-        self.processes.lock().unwrap().find(pid).map(|process| process.start_time)
+        self.probed().find(pid).map(|process| process.start_time)
     }
 
     fn group_members(&self, group: u32) -> Result<Vec<u32>, String> {
-        Ok(self.processes.lock().unwrap().members(group))
+        Ok(self.probed().members(group))
     }
 
     fn boot_id(&self) -> Result<String, String> {
-        Ok(format!("boot-{}", self.processes.lock().unwrap().boots))
+        Ok(format!("boot-{}", self.probed().boots))
     }
 }
