@@ -331,6 +331,28 @@ fn a_running_server_is_still_found_and_stopped_after_its_instance_moved_to_anoth
 }
 
 #[test]
+fn stopping_a_loading_server_that_has_no_launch_note_says_to_try_again_once_it_has_loaded() {
+    let bench = Bench::new();
+    let mut server = Command::new(&bench.config.executable_path)
+        .args(["--port", &bench.config.port.to_string()])
+        .env("FAKE_SERVER_LOADING_MS", STILL_LOADING_MS)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let said = bench.succeeds(&["stop", "Fake"]);
+    assert!(server.try_wait().unwrap().is_none());
+    assert!(said.starts_with("Nothing to stop: ") && !said.contains("isn't running"), "{said}");
+    assert!(said.contains("may still be loading") && said.contains("`localbar status` shows Running"), "{said}");
+}
+
+#[test]
+fn stopping_an_external_instance_with_no_server_does_not_mention_loading() {
+    let bench = Bench::new();
+    bench.put_on_one_port(&[("Fake", ServerType::External)]);
+    assert_eq!(bench.succeeds(&["stop", "Fake"]), "Nothing to stop: \"Fake\" isn't running.\n");
+}
+
+#[test]
 fn a_server_run_by_hand_is_stopped() {
     let bench = Bench::new();
     let mut server = bench.run_server_by_hand(RECOGNISED);

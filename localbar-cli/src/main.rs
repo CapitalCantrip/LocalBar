@@ -16,6 +16,7 @@ use localbar_core::host::{exec_path, OsProcessHost};
 use localbar_core::manager::{InstanceManager, InstanceSnapshot, ManagerParts, StartOutcome, StopOutcome, SystemClock};
 use localbar_core::persistence::{default_data_dir, ReadOnlyPersistence, STATE_FILE_NAME};
 use localbar_core::registry::InstanceRegistry;
+use localbar_core::types::ServerType;
 
 #[derive(Parser)]
 #[command(name = "localbar", version, about = "Start, stop and check your local LLM servers")]
@@ -122,15 +123,19 @@ fn start(manager: &InstanceManager, wanted: &str) -> Result<String, String> {
 
 fn stop(manager: &InstanceManager, wanted: &str) -> Result<String, String> {
     let instance = find(manager, wanted)?;
-    Ok(match manager.stop(instance.id)? {
-        StopOutcome::Stopped => format!("Stopped \"{}\".", instance.name),
-        StopOutcome::NotRunning => format!("Nothing to stop: \"{}\" isn't running.", instance.name),
+    let name = &instance.name;
+    Ok(match (manager.stop(instance.id)?, instance.server_type) {
+        (StopOutcome::Stopped, _) => format!("Stopped \"{name}\"."),
+        (StopOutcome::NotRunning, ServerType::External) => format!("Nothing to stop: \"{name}\" isn't running."),
+        (StopOutcome::NotRunning, _) => format!(
+            "Nothing to stop: LocalBar sees no server for \"{name}\". If you or the app just started one, it may still be loading: stop it once `localbar status` shows Running."
+        ),
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use localbar_core::types::{ServerInstanceConfig, ServerType};
+    use localbar_core::types::ServerInstanceConfig;
 
     use super::*;
 
