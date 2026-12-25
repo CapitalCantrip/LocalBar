@@ -69,6 +69,12 @@ struct Subject {
     launched: Option<Launched>,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum StopTarget {
+    LaunchedGroup(u32),
+    FoundListener(u32),
+}
+
 struct Observation {
     healthy: bool,
     recognised: Option<u32>,
@@ -143,7 +149,7 @@ impl InstanceManager {
         }
         let grace = self.begin_stop(id, &*subject.driver)?;
         let target = self.stop_target(&subject);
-        let killed = target.map_or(Ok(()), |pid| self.host.stop(pid, grace));
+        let killed = target.map_or(Ok(()), |target| self.end(target, grace));
         let result = killed.and_then(|()| self.check_stopped(&subject.config, target));
         let events = {
             let mut state = self.lock();
@@ -239,7 +245,7 @@ impl InstanceManager {
         if self.record_launch(id, pid) {
             return Ok(StartOutcome::Launched { pid, log_file });
         }
-        self.host.stop(pid, Duration::ZERO)?;
+        self.host.stop_group(pid, Duration::ZERO)?;
         Err("the instance was stopped while it was starting".to_string())
     }
 
@@ -275,16 +281,25 @@ impl InstanceManager {
         Ok(Duration::from_secs_f64(plan.grace_secs.max(0.0)))
     }
 
-    fn stop_target(&self, subject: &Subject) -> Option<u32> {
+    fn stop_target(&self, subject: &Subject) -> Option<StopTarget> {
         let launched = subject.launched.map(|l| l.pid).filter(|pid| self.host.alive(*pid));
-        launched.or_else(|| self.recognised_listener(subject))
+        launched
+            .map(StopTarget::LaunchedGroup)
+            .or_else(|| self.recognised_listener(subject).map(StopTarget::FoundListener))
+    }
+
+    fn end(&self, target: StopTarget, grace: Duration) -> Result<(), String> {
+        match target {
+            StopTarget::LaunchedGroup(group) => self.host.stop_group(group, grace),
+            StopTarget::FoundListener(pid) => self.host.stop(pid, grace),
+        }
     }
 
     fn recognised_listener(&self, subject: &Subject) -> Option<u32> {
         lifecycle::recognised_pid(&*subject.driver, self.listener(subject.config.port).as_ref())
     }
 
-    fn check_stopped(&self, config: &ServerInstanceConfig, target: Option<u32>) -> Result<(), String> {
+    fn check_stopped(&self, config: &ServerInstanceConfig, target: Option<StopTarget>) -> Result<(), String> {
         let open = self.host.port_is_open(&config.host, config.port);
         match (target, open) {
             (Some(_), true) => Err(format!("The server was stopped, but port {} is still in use.", config.port)),

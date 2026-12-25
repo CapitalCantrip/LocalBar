@@ -1,7 +1,23 @@
+#[cfg(all(unix, any(test, not(target_os = "macos"))))]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+
 use std::time::Duration;
 
 use super::{ProcessHost, SpawnError, SpawnSpec};
 use crate::net;
+
+pub use platform::is_executable_file;
+pub(super) use platform::{end_session, start_new_session};
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessState {
+    Running { start_time: u64 },
+    Gone,
+    Hidden,
+}
 
 #[derive(Debug, Default)]
 pub struct OsProcessHost;
@@ -30,17 +46,40 @@ impl ProcessHost for OsProcessHost {
     fn stop(&self, pid: u32, grace: Duration) -> Result<(), String> {
         platform::stop(pid, grace)
     }
+
+    fn stop_group(&self, group: u32, grace: Duration) -> Result<(), String> {
+        platform::stop_group(group, grace)
+    }
+
+    fn process_group(&self, pid: u32) -> Result<u32, String> {
+        platform::process_group(pid)
+    }
+
+    fn start_time(&self, pid: u32) -> Result<u64, String> {
+        platform::start_time(pid)
+    }
+
+    fn group_members(&self, group: u32) -> Result<Vec<u32>, String> {
+        platform::group_members(group)
+    }
+
+    fn boot_id(&self) -> Result<String, String> {
+        platform::boot_id()
+    }
 }
 
 #[cfg(unix)]
 mod platform {
     use std::fs::File;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use super::{SpawnError, SpawnSpec};
+    #[cfg(target_os = "macos")]
+    use super::macos as kernel;
+    use super::{ProcessState, SpawnError, SpawnSpec};
     use crate::executable::PATH_ENV_VAR;
     use crate::host::exec_path;
 
@@ -48,6 +87,34 @@ mod platform {
     const KILL_WAIT: Duration = Duration::from_secs(2);
     const LONGEST_GRACE: Duration = Duration::from_secs(60);
     const INIT_PID: libc::pid_t = 1;
+    const ANY_EXECUTE_PERMISSION_BITS: u32 = 0o111;
+
+    #[cfg(not(target_os = "macos"))]
+    mod kernel {
+        use std::path::Path;
+
+        use super::super::{linux, ProcessState};
+
+        const PROC_FOLDER: &str = "/proc";
+
+        pub fn state(pid: libc::pid_t) -> ProcessState {
+            linux::state(Path::new(PROC_FOLDER), pid)
+        }
+
+        pub fn processes_in_group(group: libc::pid_t) -> Result<Vec<libc::pid_t>, String> {
+            linux::processes_in_group(Path::new(PROC_FOLDER), group)
+        }
+
+        pub fn boot_id() -> Result<String, String> {
+            linux::boot_id(Path::new(PROC_FOLDER))
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Target {
+        Process(libc::pid_t),
+        Group(libc::pid_t),
+    }
 
     pub fn spawn_detached(spec: &SpawnSpec) -> Result<u32, SpawnError> {
         let resolved = exec_path::resolve_command(&spec.program).map_err(SpawnError::NotFound)?;
@@ -65,11 +132,24 @@ mod platform {
         if let Some(dir) = &spec.working_directory {
             command.current_dir(dir);
         }
+        start_new_session(&mut command);
+        command.spawn().map(|child| child.id()).map_err(|e| SpawnError::Failed(format!("spawn failed: {e}")))
+    }
+
+    pub fn start_new_session(command: &mut Command) {
         // SAFETY: the closure runs in the forked child before exec and calls only setsid(2), which is async-signal-safe.
         unsafe {
             command.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
         }
-        command.spawn().map(|child| child.id()).map_err(|e| SpawnError::Failed(format!("spawn failed: {e}")))
+    }
+
+    pub fn end_session(leader: &mut Child) {
+        let _ = stop_group(leader.id(), Duration::ZERO);
+        let _ = leader.wait();
+    }
+
+    pub fn is_executable_file(path: &Path) -> bool {
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & ANY_EXECUTE_PERMISSION_BITS != 0)
     }
 
     fn open_log(spec: &SpawnSpec) -> std::io::Result<(File, File)> {
@@ -90,17 +170,56 @@ mod platform {
         libc::pid_t::try_from(pid).ok().filter(|pid| *pid > INIT_PID)
     }
 
+    fn signalable_group(group: u32, own_group: libc::pid_t) -> Option<libc::pid_t> {
+        signalable(group).filter(|group| *group != own_group)
+    }
+
+    fn own_group() -> libc::pid_t {
+        // SAFETY: getpgrp(2) takes no arguments and cannot fail.
+        unsafe { libc::getpgrp() }
+    }
+
     pub fn alive(pid: u32) -> bool {
-        let Some(pid) = signalable(pid) else { return false };
+        signalable(pid).is_some_and(is_running)
+    }
+
+    fn is_running(pid: libc::pid_t) -> bool {
         reap_if_exited(pid);
-        // SAFETY: kill(2) with signal 0 only probes for the pid's existence and permission; it sends no signal.
-        let found = unsafe { libc::kill(pid, 0) } == 0;
-        found || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        kernel::state(pid) != ProcessState::Gone
     }
 
     fn reap_if_exited(pid: libc::pid_t) {
         // SAFETY: a null status pointer is allowed, and WNOHANG makes waitpid(2) return at once; it only affects our own children.
         unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+    }
+
+    pub fn process_group(pid: u32) -> Result<u32, String> {
+        let target = signalable(pid).filter(|pid| is_running(*pid)).ok_or_else(|| not_running(pid))?;
+        // SAFETY: getpgid(2) only reads the group id of the given pid.
+        let group = unsafe { libc::getpgid(target) };
+        u32::try_from(group).map_err(|_| not_running(pid))
+    }
+
+    pub fn start_time(pid: u32) -> Result<u64, String> {
+        match signalable(pid).map(kernel::state) {
+            Some(ProcessState::Running { start_time }) => Ok(start_time),
+            Some(ProcessState::Hidden) => Err(format!("LocalBar isn't allowed to inspect process {pid}")),
+            Some(ProcessState::Gone) | None => Err(not_running(pid)),
+        }
+    }
+
+    fn not_running(pid: u32) -> String {
+        format!("process {pid} isn't running")
+    }
+
+    pub fn group_members(group: u32) -> Result<Vec<u32>, String> {
+        let group = signalable(group).ok_or_else(|| format!("{group} is not a process group LocalBar can inspect"))?;
+        let running = kernel::processes_in_group(group)?.into_iter().filter(|pid| is_running(*pid));
+        Ok(running.filter_map(|pid| u32::try_from(pid).ok()).collect())
+    }
+
+    pub fn boot_id() -> Result<String, String> {
+        kernel::boot_id()
     }
 
     fn command_output(program: &str, args: &[&str]) -> Option<String> {
@@ -123,37 +242,93 @@ mod platform {
     }
 
     pub fn stop(pid: u32, grace: Duration) -> Result<(), String> {
-        let Some(target) = signalable(pid) else { return Err(format!("{pid} is not a process LocalBar can stop")) };
-        send(target, libc::SIGTERM);
-        if exits_within(pid, grace.min(LONGEST_GRACE)) {
-            return Ok(());
-        }
-        send(target, libc::SIGKILL);
-        if exits_within(pid, KILL_WAIT) {
-            return Ok(());
-        }
-        Err(format!("process {pid} survived SIGKILL"))
+        let target = signalable(pid).ok_or_else(|| format!("{pid} is not a process LocalBar can stop"))?;
+        end(Target::Process(target), grace)
     }
 
-    fn send(pid: libc::pid_t, signal: libc::c_int) {
-        // SAFETY: kill(2) is safe to call with any pid; signalable() has excluded process groups and init.
-        unsafe { libc::kill(pid, signal) };
+    pub fn stop_group(group: u32, grace: Duration) -> Result<(), String> {
+        let target = signalable_group(group, own_group())
+            .ok_or_else(|| format!("{group} is not a process group LocalBar can stop"))?;
+        end(Target::Group(target), grace)
     }
 
-    fn exits_within(pid: u32, limit: Duration) -> bool {
-        let deadline = Instant::now() + limit;
-        while alive(pid) {
-            if Instant::now() >= deadline {
-                return false;
+    fn end(target: Target, grace: Duration) -> Result<(), String> {
+        if target.is_gone()? {
+            return Ok(());
+        }
+        target.send(libc::SIGTERM);
+        if target.goes_within(grace.min(LONGEST_GRACE))? {
+            return Ok(());
+        }
+        target.send(libc::SIGKILL);
+        if target.goes_within(KILL_WAIT)? {
+            return Ok(());
+        }
+        Err(format!("{target} survived SIGKILL"))
+    }
+
+    impl Target {
+        fn send(self, signal: libc::c_int) {
+            let id = match self {
+                Target::Process(pid) => pid,
+                Target::Group(group) => -group,
+            };
+            // SAFETY: kill(2) touches no memory; signalable() and signalable_group() have excluded init, our own group and "everything".
+            unsafe { libc::kill(id, signal) };
+        }
+
+        fn is_gone(self) -> Result<bool, String> {
+            match self {
+                Target::Process(pid) => Ok(!is_running(pid)),
+                Target::Group(group) => group_members(group.unsigned_abs()).map(|members| members.is_empty()),
             }
-            std::thread::sleep(EXIT_POLL_INTERVAL);
         }
-        true
+
+        fn goes_within(self, limit: Duration) -> Result<bool, String> {
+            let deadline = Instant::now() + limit;
+            while !self.is_gone()? {
+                if Instant::now() >= deadline {
+                    return Ok(false);
+                }
+                std::thread::sleep(EXIT_POLL_INTERVAL);
+            }
+            Ok(true)
+        }
+    }
+
+    impl std::fmt::Display for Target {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Target::Process(pid) => write!(f, "process {pid}"),
+                Target::Group(group) => write!(f, "process group {group}"),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const OWN_GROUP: libc::pid_t = 500;
+
+        #[test]
+        fn a_group_that_would_reach_beyond_one_server_is_never_signalled() {
+            let everything_once_negated = 1;
+            let callers_group_once_negated = 0;
+            let negative_as_a_pid = u32::MAX;
+            let lowest_pid_as_unsigned = 1 << 31;
+            for group in [everything_once_negated, callers_group_once_negated, 500, negative_as_a_pid, lowest_pid_as_unsigned] {
+                assert_eq!(signalable_group(group, OWN_GROUP), None, "{group}");
+            }
+            assert_eq!(signalable_group(501, OWN_GROUP), Some(501));
+        }
     }
 }
 
 #[cfg(not(unix))]
 mod platform {
+    use std::path::Path;
+    use std::process::{Child, Command};
     use std::time::Duration;
 
     use super::{SpawnError, SpawnSpec};
@@ -178,5 +353,36 @@ mod platform {
 
     pub fn stop(_pid: u32, _grace: Duration) -> Result<(), String> {
         Err(UNSUPPORTED.to_string())
+    }
+
+    pub fn stop_group(_group: u32, _grace: Duration) -> Result<(), String> {
+        Err(UNSUPPORTED.to_string())
+    }
+
+    pub fn process_group(_pid: u32) -> Result<u32, String> {
+        Err(UNSUPPORTED.to_string())
+    }
+
+    pub fn start_time(_pid: u32) -> Result<u64, String> {
+        Err(UNSUPPORTED.to_string())
+    }
+
+    pub fn group_members(_group: u32) -> Result<Vec<u32>, String> {
+        Err(UNSUPPORTED.to_string())
+    }
+
+    pub fn boot_id() -> Result<String, String> {
+        Err(UNSUPPORTED.to_string())
+    }
+
+    pub fn start_new_session(_command: &mut Command) {}
+
+    pub fn end_session(leader: &mut Child) {
+        let _ = leader.kill();
+        let _ = leader.wait();
+    }
+
+    pub fn is_executable_file(path: &Path) -> bool {
+        path.is_file()
     }
 }
