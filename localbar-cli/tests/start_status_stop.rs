@@ -1,16 +1,18 @@
 #![cfg(unix)]
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 use localbar_core::driver::ServerDriver;
 use localbar_core::drivers::mlx_lm::MLXLMDriver;
-use localbar_core::host::{OsProcessHost, ProcessHost};
+use localbar_core::host::{exec_path, OsProcessHost, ProcessHost};
 use localbar_core::manager::log_file;
 use localbar_core::persistence::{FilePersistence, Persistence, STATE_FILE_NAME};
 use localbar_core::types::{ServerInstanceConfig, ServerType};
 
+const SHELL_WITHOUT_A_PATH: &str = "/usr/bin/false";
 const FAKE_SERVER_SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_mlx_server.rs");
 const RUNNING_WAIT: Duration = Duration::from_secs(20);
 const SLOW_LOADING_MS: &str = "3000";
@@ -20,6 +22,7 @@ struct Bench {
     folder: tempfile::TempDir,
     config: ServerInstanceConfig,
     loading_ms: &'static str,
+    shell: PathBuf,
 }
 
 impl Drop for Bench {
@@ -57,12 +60,31 @@ impl Bench {
         let mut config = ServerInstanceConfig::new("Fake", ServerType::MlxLm, free_port(), server.to_str().unwrap());
         config.selected_model_key = Some("fake-model".into());
         FilePersistence::new(folder.path().join(STATE_FILE_NAME)).save_instances(std::slice::from_ref(&config)).unwrap();
-        Self { folder, config, loading_ms }
+        Self { folder, config, loading_ms, shell: SHELL_WITHOUT_A_PATH.into() }
+    }
+
+    fn use_executable(&mut self, executable: &str) {
+        self.config.executable_path = executable.into();
+        FilePersistence::new(self.folder.path().join(STATE_FILE_NAME))
+            .save_instances(std::slice::from_ref(&self.config))
+            .unwrap();
+    }
+
+    fn use_slow_shell_that_adds(&mut self, extra_folder: &Path) {
+        let shell = self.folder.path().join("slow-shell");
+        let script = format!(
+            "#!/bin/sh\nsleep 1\nPATH='{}':$PATH\nfor script; do :; done\neval \"$script\"\n",
+            extra_folder.display()
+        );
+        std::fs::write(&shell, script).unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        self.shell = shell;
     }
 
     fn localbar(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_localbar"))
             .env("FAKE_SERVER_LOADING_MS", self.loading_ms)
+            .env("SHELL", &self.shell)
             .arg("--data-dir")
             .arg(self.folder.path())
             .args(args)
@@ -123,6 +145,28 @@ fn stopping_a_server_that_is_still_loading_says_it_may_be_loading() {
     assert!(started.contains("don't start it again"), "{started}");
     assert!(stopped.contains("may still be loading"), "{stopped}");
     assert!(bench.succeeds(&["stop", "Fake"]).contains("Stopped"));
+}
+
+#[test]
+fn start_waits_for_a_slow_login_shell_before_looking_for_the_executable() {
+    let mut bench = Bench::new();
+    let tools = bench.folder.path().join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    std::fs::rename(bench.folder.path().join("mlx_lm.server"), tools.join("localbar-test-server")).unwrap();
+    bench.use_executable("localbar-test-server");
+    bench.use_slow_shell_that_adds(&tools);
+    bench.succeeds(&["start", "Fake"]);
+    bench.status_until("Running");
+}
+
+#[test]
+fn a_missing_executable_gives_the_same_error_as_the_app() {
+    let mut bench = Bench::new();
+    bench.use_executable("localbar-definitely-missing-server");
+    let output = bench.localbar(&["start", "Fake"]);
+    let in_the_app = exec_path::resolve_command("localbar-definitely-missing-server").unwrap_err().message();
+    assert!(!output.status.success());
+    assert_eq!(String::from_utf8(output.stderr).unwrap(), format!("localbar: {in_the_app}\n"));
 }
 
 #[test]
