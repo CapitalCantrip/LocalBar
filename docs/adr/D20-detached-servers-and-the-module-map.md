@@ -140,9 +140,10 @@ This settles the three questions *Consequences* left open for S1a, and how the p
 ### Quit, to be built in T6
 
 - Quit stops only servers this app session started. Servers from the command line or an earlier session keep running. This is today's rule (D3's #61 addendum) and stays the default.
-- T6 replaces `keep_servers_running_on_quit` with one setting, **When I quit LocalBar**: leave all servers running; stop only servers this app session started (default); or stop every server LocalBar shows as running. One setting, because two switches could contradict each other. An existing "keep running" choice carries over to the first option.
-- When servers would be left running, quit asks first, names them, and offers **Stop them too**, **Leave running** and "Don't ask again". A notification was rejected: it needs permission and arrives too late to change the outcome.
-- External instances are never stopped under any choice.
+- `keep_servers_running_on_quit` stays as it is: one switch for the whole app. When it is on, quit stops nothing and asks nothing.
+- When it is off and quit would leave non-External servers running that LocalBar shows as running, it asks first, names them, and offers **Stop them too** or **Leave running**, with "Remember my choice". A notification was rejected: it needs permission and arrives too late to change the outcome.
+- The remembered answer is a setting shown under that switch, **Servers started elsewhere**: ask (default), leave running, or stop. That is where a remembered answer is undone. It has no effect while the switch is on, so the two cannot contradict each other. One three-way setting replacing the switch was considered and turned down: it says the same thing with a migration.
+- External instances are never stopped by quit.
 
 ### Module map
 
