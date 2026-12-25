@@ -2,4 +2,4 @@
 import type { ParamValues } from "./ParamValues";
 import type { ServerType } from "./ServerType";
 
-export type ServerInstanceConfig = { id: string, name: string, server_type: ServerType, host: string, port: number, executable_path: string, selected_model_key: string | null, instance_params: ParamValues, active_profile_id: string | null, managed_model_tag: string | null, start_on_launch: boolean, was_running_when_quit: boolean, model_search_path_override: string | null, };
+export type ServerInstanceConfig = { id: string, name: string, server_type: ServerType, host: string, port: number, executable_path: string, selected_model_key: string | null, instance_params: ParamValues, active_profile_id: string | null, managed_model_tag: string | null, start_on_launch: boolean, was_running_when_quit: boolean, model_search_path_override: string | null, params_saved: boolean, };

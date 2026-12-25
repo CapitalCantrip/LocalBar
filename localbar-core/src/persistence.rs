@@ -571,6 +571,7 @@ mod tests {
         }
         let expected = [remembered("a", 3.0), remembered("b", 2.0)].map(|entry| (entry.key(), entry));
         let reopened = FilePersistence::new(path);
+        assert_eq!(reopened.read().unwrap().remembered_models.len(), expected.len());
         assert_eq!(reopened.load_model_memory().unwrap(), HashMap::from(expected));
         assert_eq!(reopened.load_instances().unwrap().len(), 1);
     }

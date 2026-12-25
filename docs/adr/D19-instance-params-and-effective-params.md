@@ -61,9 +61,10 @@ Until #148, `FilePersistence` could not save ModelMemory (a struct can't be a JS
 
 Two rules change:
 
-1. **ModelMemory applies only when the instance has no saved params.** Once params are saved, a cleared field falls back to the driver default. This keeps "what the editor shows is what runs". It also means an instance that already had saved params runs as it did before #148. An instance whose saved params are all blank counts as having none.
+1. **ModelMemory applies only when the instance has no saved params.** Once params are saved, a cleared field falls back to the driver default. This keeps "what the editor shows is what runs". It also means an instance that already had saved params runs as it did before #148. Saving counts even when every field is blank: `params_saved` on the instance records it. Files from before #148 lack that flag, so there an instance counts as saved only if some value is set.
 2. **A run with an Active profile doesn't update the remembered params.** Its restart time is still recorded.
+3. **ModelMemory params apply to mlx-lm only.** Ollama reads params from the managed model, which LocalBar bakes when params, the profile or the model change on a running server, not on start. Remembered values would show in the editor without being baked, and values that never ran would be recorded. Ollama restart times are still recorded. #152 tracks adding Ollama.
 
-A new instance of a model still starts from the last working setup.
+An mlx-lm instance without saved params, new or old, starts from the latest working setup of its model.
 
 `state.json` holds the entries as a list, `remembered_models`. The old `model_memory` field was only ever empty; it is ignored and dropped on the next save. Using a new name lets an older LocalBar still open the file.

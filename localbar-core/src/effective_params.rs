@@ -2,19 +2,24 @@ use uuid::Uuid;
 
 use crate::driver::ServerDriver;
 use crate::registry::InstanceRegistry;
-use crate::types::{CanonicalParam, ModelMemoryKey, ParamDescriptor, ParamValues};
+use crate::types::{CanonicalParam, ModelMemoryKey, ParamDescriptor, ParamValues, ServerInstanceConfig};
 
 pub fn effective_params(reg: &InstanceRegistry, id: Uuid, driver: &dyn ServerDriver) -> Result<ParamValues, String> {
     let config = reg.get_config(id).ok_or_else(|| format!("effective_params: no instance {id}"))?;
-    let memory = config.selected_model_key.as_ref().and_then(|model_key| {
-        reg.get_model_memory(&ModelMemoryKey { server_type: config.server_type, model_key: model_key.clone() })
-    });
     Ok(layer(
         &driver.param_schema(),
-        memory.map(|m| &m.last_used_params),
+        remembered_params(reg, config),
         &config.instance_params,
         reg.get_active_profile_params(id),
     ))
+}
+
+fn remembered_params<'a>(reg: &'a InstanceRegistry, config: &ServerInstanceConfig) -> Option<&'a ParamValues> {
+    if config.has_saved_params() || !crate::reads_params_only_at_launch(config.server_type) {
+        return None;
+    }
+    let key = ModelMemoryKey { server_type: config.server_type, model_key: config.selected_model_key.clone()? };
+    reg.get_model_memory(&key).map(|memory| &memory.last_used_params)
 }
 
 fn layer(
@@ -24,7 +29,7 @@ fn layer(
     profile: Option<&ParamValues>,
 ) -> ParamValues {
     let mut effective = defaults_of(driver_defaults);
-    if let Some(memory) = memory.filter(|_| instance.is_empty()) {
+    if let Some(memory) = memory {
         overlay(&mut effective, memory, SystemPromptRule::FallBackWhenUnset);
     }
     overlay(&mut effective, instance, SystemPromptRule::FallBackWhenUnset);
@@ -175,6 +180,13 @@ mod tests {
     fn a_cleared_instance_field_falls_back_to_the_driver_default_even_when_the_model_is_remembered() {
         let mut instance = ParamValues::default();
         instance.values.insert(CanonicalParam::MaxTokens, ParamValue::Int(256));
+        let params = effective(Layers { memory: Some(temperature(0.3)), instance, ..Layers::default() });
+        assert_eq!(temperature_of(&params), Some(&ParamValue::Double(MOCK_DEFAULT_TEMPERATURE)));
+    }
+
+    #[test]
+    fn an_instance_with_only_a_saved_system_prompt_ignores_the_remembered_params() {
+        let instance = prompt(Some("from instance"));
         let params = effective(Layers { memory: Some(temperature(0.3)), instance, ..Layers::default() });
         assert_eq!(temperature_of(&params), Some(&ParamValue::Double(MOCK_DEFAULT_TEMPERATURE)));
     }

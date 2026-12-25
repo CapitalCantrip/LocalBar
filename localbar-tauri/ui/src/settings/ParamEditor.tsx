@@ -11,16 +11,26 @@ export function ParamEditor({ instance, onRefresh }: {
   const [schema, setSchema] = useState<ParamSchemaEntry[]>([])
   const [systemPrompt, setSystemPrompt] = useState('')
   const [busy, setBusy] = useState(false)
+  const [saves, setSaves] = useState(0)
   const [takesEffectOnNextStart, setTakesEffectOnNextStart] = useState(false)
 
   useEffect(() => {
     setTakesEffectOnNextStart(false)
+  }, [instance.id, instance.selected_model_key])
+
+  useEffect(() => {
+    let current = true
     ipc.getEffectiveParams(instance.id).then(p => {
+      if (!current) return
       setParams(p)
       setSystemPrompt(p.system_prompt ?? '')
     }).catch(() => {})
+    return () => { current = false }
+  }, [instance.id, instance.selected_model_key, saves])
+
+  useEffect(() => {
     ipc.getParamSchema(instance.server_type).then(setSchema).catch(() => {})
-  }, [instance.id, instance.server_type])
+  }, [instance.server_type])
 
   const setField = (key: CanonicalParam, raw: string, kind: 'double' | 'int') => {
     const num = kind === 'int' ? parseInt(raw, 10) : parseFloat(raw)
@@ -39,6 +49,7 @@ export function ParamEditor({ instance, onRefresh }: {
     try {
       const saved = await ipc.updateInstanceParams(instance.id, { ...params, system_prompt: systemPrompt || null })
       setTakesEffectOnNextStart(saved.takes_effect_on_next_start)
+      setSaves(n => n + 1)
       onRefresh()
     } finally { setBusy(false) }
   }

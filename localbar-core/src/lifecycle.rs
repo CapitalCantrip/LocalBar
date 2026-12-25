@@ -492,7 +492,7 @@ fn persist_startup_metrics(
 }
 
 fn remember_params(reg: &mut InstanceRegistry, id: Uuid, driver: &dyn ServerDriver) -> Result<(), String> {
-    if reg.get_active_profile_params(id).is_some() {
+    if !crate::reads_params_only_at_launch(driver.server_type()) || reg.get_active_profile_params(id).is_some() {
         return Ok(());
     }
     let ran = effective_params(reg, id, driver)?;
@@ -1287,6 +1287,40 @@ mod tests {
 
         run_once(&mut reg, id, &MockDriver::new_unhealthy(ServerType::MlxLm));
         let key = ModelMemoryKey { server_type: ServerType::MlxLm, model_key: "model-a".into() };
+        let memory = reg.get_model_memory(&key).unwrap();
+        assert_eq!(memory.last_used_params, ParamValues::default());
+        assert_eq!(memory.restart_duration_samples, vec![1.0]);
+    }
+
+    #[test]
+    fn params_saved_blank_after_a_run_stay_blank_on_the_next_start() {
+        let mut reg = make_registry();
+        let id = reg.add_instance(mlx_config("model-a"));
+        let driver = MockDriver::new_unhealthy(ServerType::MlxLm);
+        let tuned = ParamValues {
+            system_prompt: Some("be brief".into()),
+            ..params(&[(CanonicalParam::Temperature, ParamValue::Double(0.3))])
+        };
+        crate::set_instance_params(&mut reg, id, tuned, &driver).unwrap();
+        run_once(&mut reg, id, &driver);
+        reg.set_phase(id, InstancePhase::Stopped).unwrap();
+        crate::set_instance_params(&mut reg, id, ParamValues::default(), &driver).unwrap();
+        run_once(&mut reg, id, &driver);
+        assert_eq!(driver.launch_params.lock().unwrap().len(), 2);
+
+        let launched = last_launch_params(&driver);
+        assert_eq!(launched.values.get(&CanonicalParam::Temperature), Some(&ParamValue::Double(0.8)));
+        assert_eq!(launched.system_prompt, None);
+    }
+
+    #[test]
+    fn an_ollama_run_keeps_its_restart_time_but_not_its_params() {
+        let mut reg = make_registry();
+        let mut cfg = ollama_config("o");
+        cfg.selected_model_key = Some("llama3:8b".into());
+        let id = reg.add_instance(cfg);
+        run_once(&mut reg, id, &MockDriver::new_unhealthy(ServerType::Ollama));
+        let key = ModelMemoryKey { server_type: ServerType::Ollama, model_key: "llama3:8b".into() };
         let memory = reg.get_model_memory(&key).unwrap();
         assert_eq!(memory.last_used_params, ParamValues::default());
         assert_eq!(memory.restart_duration_samples, vec![1.0]);
