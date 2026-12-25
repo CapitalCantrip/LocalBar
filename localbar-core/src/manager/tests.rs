@@ -23,7 +23,10 @@ struct Bench {
     health: Arc<Mutex<HealthStatus>>,
     recognises: Arc<Mutex<bool>>,
     events: Arc<Mutex<Vec<InstancePhase>>>,
+    during_event: Interruption,
 }
+
+type Interruption = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
 fn instance(name: &str, server_type: ServerType, port: u16) -> ServerInstanceConfig {
     let mut config = ServerInstanceConfig::new(name, server_type, port, "mlx_lm.server");
@@ -42,8 +45,12 @@ fn mock_drivers(health: Arc<Mutex<HealthStatus>>, recognises: Arc<Mutex<bool>>) 
     })
 }
 
-fn phase_recorder(phases: Arc<Mutex<Vec<InstancePhase>>>) -> EventSink {
+fn phase_recorder(phases: Arc<Mutex<Vec<InstancePhase>>>, interruption: Interruption) -> EventSink {
     Arc::new(move |event| {
+        let action = interruption.lock().unwrap().take();
+        if let Some(action) = action {
+            action();
+        }
         if let LifecycleEvent::PhaseChanged(_, phase) = event {
             phases.lock().unwrap().push(phase.clone());
         }
@@ -57,15 +64,16 @@ fn bench_with(persistence: Box<dyn Persistence>, configs: &[ServerInstanceConfig
     let health = Arc::new(Mutex::new(HealthStatus::Unreachable));
     let recognises = Arc::new(Mutex::new(true));
     let events = Arc::new(Mutex::new(Vec::new()));
+    let during_event = Interruption::default();
     let manager = Arc::new(InstanceManager::new(ManagerParts {
         registry: registry_of(persistence, configs),
         host: host.clone(),
         drivers: mock_drivers(health.clone(), recognises.clone()),
         clock: clock.clone(),
-        events: phase_recorder(events.clone()),
+        events: phase_recorder(events.clone(), during_event.clone()),
         data_dir: data.path().to_path_buf(),
     }));
-    Bench { manager, configs: configs.to_vec(), data, host, clock, health, recognises, events }
+    Bench { manager, configs: configs.to_vec(), data, host, clock, health, recognises, events, during_event }
 }
 
 fn registry_of(persistence: Box<dyn Persistence>, configs: &[ServerInstanceConfig]) -> InstanceRegistry {
@@ -110,8 +118,16 @@ impl Bench {
     }
 
     fn another_manager_with(&self, configs: &[ServerInstanceConfig]) -> Arc<InstanceManager> {
+        self.another_manager_over(Box::new(InMemoryPersistence::default()), configs)
+    }
+
+    fn another_manager_over(
+        &self,
+        persistence: Box<dyn Persistence>,
+        configs: &[ServerInstanceConfig],
+    ) -> Arc<InstanceManager> {
         Arc::new(InstanceManager::new(ManagerParts {
-            registry: registry_of(Box::new(InMemoryPersistence::default()), configs),
+            registry: registry_of(persistence, configs),
             host: self.host.clone(),
             drivers: mock_drivers(self.health.clone(), self.recognises.clone()),
             clock: self.clock.clone(),
@@ -122,6 +138,10 @@ impl Bench {
 
     fn note_file(&self, id: Uuid) -> PathBuf {
         self.data.path().join(NOTE_FOLDER).join(format!("{id}.json"))
+    }
+
+    fn during_next_event(&self, action: impl FnOnce() + Send + 'static) {
+        *self.during_event.lock().unwrap() = Some(Box::new(action));
     }
 
     fn hold_port(&self, port: u16) -> HeldPorts {

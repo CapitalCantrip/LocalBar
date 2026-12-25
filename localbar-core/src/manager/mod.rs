@@ -67,7 +67,6 @@ struct Activity {
 
 struct State {
     registry: InstanceRegistry,
-    launched: HashMap<Uuid, u32>,
     activity: HashMap<Uuid, Activity>,
 }
 
@@ -131,6 +130,10 @@ pub fn log_file(data_dir: &Path, id: Uuid) -> PathBuf {
     log_file_in(&data_dir.join(LOG_FOLDER), id)
 }
 
+pub fn port_lock_file(data_dir: &Path, port: u16) -> PathBuf {
+    port_lock::lock_path(&data_dir.join(LOCK_FOLDER), port)
+}
+
 fn log_file_in(folder: &Path, id: Uuid) -> PathBuf {
     folder.join(id.to_string()).with_extension(LOG_EXTENSION)
 }
@@ -138,7 +141,7 @@ fn log_file_in(folder: &Path, id: Uuid) -> PathBuf {
 impl InstanceManager {
     pub fn new(parts: ManagerParts) -> Self {
         Self {
-            state: Mutex::new(State { registry: parts.registry, launched: HashMap::new(), activity: HashMap::new() }),
+            state: Mutex::new(State { registry: parts.registry, activity: HashMap::new() }),
             host: parts.host,
             drivers: parts.drivers,
             clock: parts.clock,
@@ -172,14 +175,7 @@ impl InstanceManager {
         let target = self.stop_target(&subject, &held)?;
         let grace = self.begin_stop(id, &*subject.driver);
         let result = self.end(&subject.config, target, grace, &held);
-        let events = {
-            let mut state = self.lock();
-            if result.is_ok() {
-                state.launched.remove(&id);
-                state.registry.consume_start_time(id);
-            }
-            lifecycle::finish_stop(&mut state.registry, id, &result)
-        };
+        let events = lifecycle::finish_stop(&mut self.lock().registry, id, &result);
         self.emit(events);
         result
     }
@@ -275,7 +271,12 @@ impl InstanceManager {
         let answers = subject.driver.health_check(&config) == HealthStatus::Healthy;
         let listener = if answers { self.host.listener_on(note.port) } else { None };
         let ours = listener.filter(|listener| self.host.process_group(*listener) == Ok(note.pid));
-        NotedServer { pid: ours.unwrap_or(pid), healthy: ours.is_some(), since_launch: self.since(note.launched_at) }
+        NotedServer {
+            pid: ours.unwrap_or(pid),
+            launched_pid: note.pid,
+            healthy: ours.is_some(),
+            since_launch: self.since(note.launched_at),
+        }
     }
 
     fn since(&self, launched_at: SystemTime) -> Duration {
@@ -386,7 +387,7 @@ impl InstanceManager {
         });
         noted.map_err(|reason| fail(self.abandon(pid, &reason, &log_file)))?;
         let mut state = self.lock();
-        state.launched.insert(id, pid);
+        state.registry.record_launch(id, pid);
         state.registry.set_adopted_pid(id, pid);
         Ok(StartOutcome::Launched { pid, log_file })
     }
@@ -456,22 +457,15 @@ impl InstanceManager {
             }
             StopTarget::FoundListener(pid) => {
                 self.host.stop(pid, grace)?;
-                self.require_free_port(config)?;
-                Ok(StopOutcome::Stopped)
+                self.stop_verdict(StopKill::AdoptedPid, config).map(|()| StopOutcome::Stopped)
             }
-            StopTarget::NoServerFound => {
-                let open = self.host.port_is_open(&config.host, config.port);
-                lifecycle::stop_outcome(StopKill::Nothing, config.port, open).map(|()| StopOutcome::NotRunning)
-            }
+            StopTarget::NoServerFound => self.stop_verdict(StopKill::Nothing, config).map(|()| StopOutcome::NotRunning),
             StopTarget::AnotherInstancesServer => Ok(StopOutcome::NotRunning),
         }
     }
 
-    fn require_free_port(&self, config: &ServerInstanceConfig) -> Result<(), String> {
-        if self.host.port_is_open(&config.host, config.port) {
-            return Err(format!("The server was stopped, but port {} is still in use.", config.port));
-        }
-        Ok(())
+    fn stop_verdict(&self, kill: StopKill, config: &ServerInstanceConfig) -> Result<(), String> {
+        lifecycle::stop_outcome(kill, config.port, self.host.port_is_open(&config.host, config.port))
     }
 
     fn recognised_listener(&self, subject: &Subject) -> Option<u32> {
@@ -495,8 +489,14 @@ impl InstanceManager {
     }
 
     fn reap(&self, id: Uuid) {
-        let launched = self.lock().launched.get(&id).copied();
-        launched.map(|pid| self.host.alive(pid));
+        let Some(pid) = self.lock().registry.launched_pid(id) else { return };
+        if self.host.alive(pid) || self.host.group_members(pid) != Ok(vec![]) {
+            return;
+        }
+        let mut state = self.lock();
+        if state.registry.launched_pid(id) == Some(pid) {
+            state.registry.forget_launch(id);
+        }
     }
 
     fn observe(&self, subject: &Subject) -> Result<Observation, String> {

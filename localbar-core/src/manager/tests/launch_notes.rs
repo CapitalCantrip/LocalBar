@@ -52,9 +52,28 @@ fn launches<E>(outcomes: &[Result<StartOutcome, E>]) -> usize {
     outcomes.iter().filter(|outcome| matches!(outcome, Ok(StartOutcome::Launched { .. }))).count()
 }
 
-fn loading_times(manager: &InstanceManager) -> Option<Vec<f64>> {
-    let key = crate::types::ModelMemoryKey { server_type: ServerType::MlxLm, model_key: "model-a".into() };
-    manager.lock().registry.get_model_memory(&key).map(|memory| memory.restart_duration_samples.clone())
+struct SavedState {
+    folder: tempfile::TempDir,
+}
+
+impl SavedState {
+    fn new() -> Self {
+        Self { folder: tempfile::tempdir().unwrap() }
+    }
+
+    fn persistence(&self) -> Box<dyn Persistence> {
+        Box::new(FilePersistence::new(self.folder.path().join(STATE_FILE_NAME)))
+    }
+
+    fn loading_times(&self) -> Option<Vec<f64>> {
+        let key = crate::types::ModelMemoryKey { server_type: ServerType::MlxLm, model_key: "model-a".into() };
+        self.persistence().load_model_memory().unwrap().remove(&key).map(|memory| memory.restart_duration_samples)
+    }
+}
+
+fn one_server_saving_to(saved: &SavedState) -> (Bench, Uuid) {
+    let config = instance("Work", ServerType::MlxLm, PORT);
+    (bench_with(saved.persistence(), std::slice::from_ref(&config)), config.id)
 }
 
 #[test]
@@ -259,21 +278,30 @@ fn a_corrupt_note_counts_as_none_and_the_next_start_replaces_it() {
 }
 
 #[test]
-fn a_note_is_only_written_or_deleted_with_its_port_locked_and_never_overwritten() {
+fn a_start_does_not_delete_a_note_that_appeared_under_a_port_it_has_not_locked() {
     let (b, id) = one_server();
-    b.launch(id);
+    let moved = moved_to(OTHER_PORT, &b);
+    b.during_next_event(move || assert!(matches!(moved.start(id), Ok(StartOutcome::Launched { .. }))));
+    let message = b.manager.start(id).unwrap_err();
+    assert!(message.contains("the launch note names port 9000"), "{message}");
     let note = note_of(&b, id);
-    let notes = LaunchNotes::new(b.data.path().join(NOTE_FOLDER));
-    let wrong_port = b.hold_port(OTHER_PORT);
-    assert!(notes.delete(id, &wrong_port).is_err());
-    assert!(notes.write_new(&note, &wrong_port).is_err());
-    let right_port = b.hold_port(PORT);
-    let newer = LaunchNote { pid: note.pid + 1, ..note.clone() };
-    assert!(notes.write_new(&newer, &right_port).is_err());
-    assert_eq!(note_of(&b, id), note);
-    notes.delete(id, &right_port).unwrap();
-    notes.write_new(&newer, &right_port).unwrap();
-    assert_eq!(note_of(&b, id), newer);
+    assert_eq!(note.port, OTHER_PORT);
+    assert!(b.host.alive(note.pid) && b.signalled_nothing());
+    assert_eq!(b.host.spawned().len(), 1);
+}
+
+#[test]
+fn a_start_never_overwrites_a_note_written_meanwhile_and_stops_the_server_it_launched() {
+    let (b, id) = one_server();
+    let moved = moved_to(OTHER_PORT, &b);
+    b.host.during_next_spawn(move || assert!(matches!(moved.start(id), Ok(StartOutcome::Launched { .. }))));
+    let message = b.manager.start(id).unwrap_err();
+    assert!(message.contains("couldn't write the launch note"), "{message}");
+    let note = note_of(&b, id);
+    assert_eq!((note.port, b.host.spawned().len()), (OTHER_PORT, 2));
+    assert!(b.host.alive(note.pid));
+    let stopped = b.host.stopped_groups();
+    assert!(stopped.len() == 1 && stopped[0] != note.pid && !b.host.alive(stopped[0]), "{stopped:?}");
 }
 
 #[test]
@@ -431,10 +459,8 @@ fn a_note_that_changes_port_while_a_stop_waits_is_only_deleted_under_its_new_por
     let manager = b.manager.clone();
     let stop = in_background(move || manager.stop(id));
     assert!(stop.recv_timeout(LONG_ENOUGH_TO_FINISH_IF_NOTHING_BLOCKS).is_err());
-    let notes = LaunchNotes::new(b.data.path().join(NOTE_FOLDER));
     let moved = LaunchNote { port: OTHER_PORT, ..note_of(&b, id) };
-    notes.delete(id, &old_port).unwrap();
-    notes.write_new(&moved, &new_port).unwrap();
+    std::fs::write(b.note_file(id), serde_json::to_vec(&moved).unwrap()).unwrap();
     drop(old_port);
     assert!(stop.recv_timeout(LONG_ENOUGH_TO_FINISH_IF_NOTHING_BLOCKS).is_err());
     assert_eq!(note_of(&b, id), moved);
@@ -454,9 +480,10 @@ fn a_failed_launch_on_a_shared_port_stays_an_error_on_refresh() {
 
 #[test]
 fn the_time_to_load_is_remembered_by_the_process_that_launched_the_server_and_only_once() {
-    let (b, id) = one_server();
+    let (saved, saved_by_other) = (SavedState::new(), SavedState::new());
+    let (b, id) = one_server_saving_to(&saved);
     let pid = b.launch(id);
-    let other = b.another_manager();
+    let other = b.another_manager_over(saved_by_other.persistence(), &b.configs);
     other.refresh();
     b.clock.advance(Duration::from_secs(3));
     b.become_healthy(pid);
@@ -464,19 +491,20 @@ fn the_time_to_load_is_remembered_by_the_process_that_launched_the_server_and_on
         manager.refresh();
         manager.refresh();
     }
-    assert_eq!((loading_times(&b.manager), loading_times(&other)), (Some(vec![3.0]), None));
+    assert_eq!((saved.loading_times(), saved_by_other.loading_times()), (Some(vec![3.0]), None));
 }
 
 #[test]
 fn a_failed_start_does_not_claim_the_loading_time_of_another_process_launch() {
-    let (b, id) = one_server();
+    let saved = SavedState::new();
+    let (b, id) = one_server_saving_to(&saved);
     b.host.fail_next_spawn(SpawnError::Failed("no".into()));
     b.manager.start(id).unwrap_err();
     b.another_manager().start(id).unwrap();
     b.manager.refresh();
     b.become_healthy(note_of(&b, id).pid);
     b.manager.refresh();
-    assert_eq!((b.phase(id), loading_times(&b.manager)), (InstancePhase::Running, None));
+    assert_eq!((b.phase(id), saved.loading_times()), (InstancePhase::Running, None));
 }
 
 #[test]
@@ -489,4 +517,87 @@ fn stopping_a_noted_server_does_not_first_wait_for_it_to_answer() {
     b.host.during_next_listener_lookup(move || *flag.lock().unwrap() = true);
     assert_eq!(b.manager.stop(id), Ok(StopOutcome::Stopped));
     assert!(!*asked.lock().unwrap());
+}
+
+#[test]
+fn a_server_that_answers_goes_quiet_and_answers_again_has_its_loading_time_remembered_once() {
+    let saved = SavedState::new();
+    let (b, id) = one_server_saving_to(&saved);
+    let pid = b.launch(id);
+    b.clock.advance(Duration::from_secs(3));
+    b.become_healthy(pid);
+    b.manager.refresh();
+    *b.health.lock().unwrap() = HealthStatus::Unreachable;
+    b.manager.refresh();
+    assert_eq!(b.phase(id), InstancePhase::Starting);
+    b.become_healthy(pid);
+    b.manager.refresh();
+    assert_eq!((b.phase(id), saved.loading_times()), (InstancePhase::Running, Some(vec![3.0])));
+}
+
+#[test]
+fn a_loading_time_is_remembered_even_if_the_launcher_exited_before_its_server_answered() {
+    let saved = SavedState::new();
+    let (b, id) = one_server_saving_to(&saved);
+    let launcher = b.launch(id);
+    let server = b.host.add_child(launcher, "mlx_lm.server");
+    b.host.exit(launcher);
+    b.manager.refresh();
+    b.clock.advance(Duration::from_secs(3));
+    b.become_healthy(server);
+    b.manager.refresh();
+    assert_eq!(saved.loading_times(), Some(vec![3.0]));
+}
+
+fn loading_times_after_another_process_launches(end_the_first_attempt: fn(&Bench, Uuid)) -> Option<Vec<f64>> {
+    let saved = SavedState::new();
+    let (b, id) = one_server_saving_to(&saved);
+    end_the_first_attempt(&b, id);
+    b.manager.refresh();
+    assert!(matches!(b.another_manager().start(id), Ok(StartOutcome::Launched { .. })));
+    b.manager.refresh();
+    assert_eq!(b.phase(id), InstancePhase::Starting);
+    b.become_healthy(note_of(&b, id).pid);
+    b.manager.refresh();
+    assert_eq!(b.phase(id), InstancePhase::Running);
+    saved.loading_times()
+}
+
+#[test]
+fn a_server_that_crashed_while_loading_does_not_claim_the_loading_time_of_another_process_launch() {
+    let crash = |b: &Bench, id| b.host.exit(b.launch(id));
+    assert_eq!(loading_times_after_another_process_launches(crash), None);
+}
+
+#[test]
+fn a_server_that_is_gone_is_forgotten_so_a_later_launch_with_the_same_pid_is_not_taken_for_it() {
+    let gone_and_pids_start_over = |b: &Bench, id| {
+        b.launch(id);
+        b.host.reboot();
+    };
+    assert_eq!(loading_times_after_another_process_launches(gone_and_pids_start_over), None);
+}
+
+#[test]
+fn a_crashed_server_whose_helper_lives_on_does_not_claim_the_loading_time_of_another_process_launch() {
+    let crash_leaving_a_helper = |b: &Bench, id| {
+        let server = b.launch(id);
+        b.host.add_child(server, "ollama runner");
+        b.host.exit(server);
+        *b.recognises.lock().unwrap() = false;
+    };
+    assert_eq!(loading_times_after_another_process_launches(crash_leaving_a_helper), None);
+}
+
+#[test]
+fn a_start_refused_for_a_port_conflict_does_not_claim_the_loading_time_of_another_process_launch() {
+    let conflict = |b: &Bench, id| {
+        let unrelated = b.host.add_process("python3 -m http.server");
+        b.host.listen(unrelated, PORT);
+        *b.recognises.lock().unwrap() = false;
+        b.manager.start(id).unwrap_err();
+        b.host.exit(unrelated);
+        *b.recognises.lock().unwrap() = true;
+    };
+    assert_eq!(loading_times_after_another_process_launches(conflict), None);
 }

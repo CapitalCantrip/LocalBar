@@ -32,7 +32,7 @@ Two things the port cannot show are covered by a record of what this process spa
 - **A server that is still loading.** Before it binds its port, nothing listens, yet the process is alive. The record (the PID, which is also the process group id) serves the start poll, and Stop and quit while Starting or SwitchingModel, since a restart switch has the same gap. After a restart the record is gone and a server still loading is not seen until it listens.
 - **A server's children.** The record lets Stop signal the whole process group for a server this process spawned, which cleans up helpers such as `ollama runner`. For a server found only by its port, Stop signals that one process.
 
-The host reaps the children it spawned, so an exited server is not left as a zombie that still answers `kill(pid, 0)`. Reaping removes the record entry, so a PID the system has reused is never signalled from the record.
+The host reaps the children it spawned, so an exited server is not left as a zombie that still answers `kill(pid, 0)`. The record entry is removed once the process has been reaped and its group is empty, so a PID the system has reused is never signalled from the record. The group counts because a launcher such as `uvx` can exit before the server it started.
 
 ### One stop path
 
@@ -59,7 +59,7 @@ The decision functions (`lifecycle`, `quit`, `effective_params`) stay in `localb
 ```text
 localbar-core/src/
 ├── host/              ProcessHost port: spawn_detached(SpawnSpec), alive, listener_on, args, stop
-│                      OS adapter (lsof, ps, kill, the login-shell PATH of D16) and a fake adapter
+│                      OS adapter (lsof, ps, kill, the login-shell PATH of D16); its fake is in testing.rs
 ├── manager/           InstanceManager: owns the registry, the host and the driver factory;
 │                      start, stop, snapshot; emits events; no Tauri
 ├── lifecycle.rs       phase decisions (D12), called by the manager
