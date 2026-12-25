@@ -250,25 +250,25 @@ mod platform {
 
     pub fn stop(pid: u32, grace: Duration) -> Result<(), String> {
         let target = signalable(pid).ok_or_else(|| format!("{pid} is not a process LocalBar can stop"))?;
-        end(Target::found(Scope::Process, target), grace)
+        end(Target::found(Scope::Process, target), grace, kernel::state)
     }
 
     pub fn stop_group(group: u32, grace: Duration) -> Result<(), String> {
         let target = signalable_group(group, own_group())
             .ok_or_else(|| format!("{group} is not a process group LocalBar can stop"))?;
-        end(Target::found(Scope::Group, target), grace)
+        end(Target::found(Scope::Group, target), grace, kernel::state)
     }
 
-    fn end(target: Target, grace: Duration) -> Result<(), String> {
-        if target.is_gone()? {
+    fn end(target: Target, grace: Duration, look: impl Fn(libc::pid_t) -> ProcessState) -> Result<(), String> {
+        if target.is_gone(&look)? {
             return Ok(());
         }
         target.send(libc::SIGTERM);
-        if target.goes_within(grace.min(LONGEST_GRACE))? {
+        if target.goes_within(grace.min(LONGEST_GRACE), &look)? {
             return Ok(());
         }
         target.send(libc::SIGKILL);
-        if target.goes_within(KILL_WAIT)? {
+        if target.goes_within(KILL_WAIT, &look)? {
             return Ok(());
         }
         Err(format!("{target} survived SIGKILL"))
@@ -288,8 +288,8 @@ mod platform {
             unsafe { libc::kill(id, signal) };
         }
 
-        fn is_gone(self) -> Result<bool, String> {
-            if self.id_was_reused(kernel::state(self.id)) {
+        fn is_gone(self, look: impl Fn(libc::pid_t) -> ProcessState) -> Result<bool, String> {
+            if self.id_was_reused(look(self.id)) {
                 return Ok(true);
             }
             match self.scope {
@@ -303,9 +303,9 @@ mod platform {
             someone_runs && self.leader != ProcessState::Hidden && self.leader != now
         }
 
-        fn goes_within(self, limit: Duration) -> Result<bool, String> {
+        fn goes_within(self, limit: Duration, look: impl Fn(libc::pid_t) -> ProcessState) -> Result<bool, String> {
             let deadline = Instant::now() + limit;
-            while !self.is_gone()? {
+            while !self.is_gone(&look)? {
                 if Instant::now() >= deadline {
                     return Ok(false);
                 }
@@ -326,9 +326,14 @@ mod platform {
 
     #[cfg(test)]
     mod tests {
+        use std::cell::Cell;
+        use std::io::Read;
+
         use super::*;
 
         const OWN_GROUP: libc::pid_t = 500;
+        const READY: &[u8; 6] = b"ready\n";
+        const TIME_FOR_A_SIGNAL_TO_LAND: Duration = Duration::from_millis(500);
 
         #[test]
         fn a_group_that_would_reach_beyond_one_server_is_never_signalled() {
@@ -353,16 +358,42 @@ mod platform {
             assert!(!reused(ProcessState::Hidden, ProcessState::Hidden));
         }
 
-        #[test]
-        fn a_process_that_took_over_the_pid_is_neither_waited_for_nor_killed() {
-            let mut newcomer = Command::new("sleep").arg("60").spawn().unwrap();
-            let id = libc::pid_t::try_from(newcomer.id()).unwrap();
-            let earlier = Target { scope: Scope::Process, id, leader: ProcessState::Running { start_time: 0 } };
-            let stopped = end(earlier, Duration::ZERO);
+        fn survives(newcomer: &mut Child) -> bool {
+            std::thread::sleep(TIME_FOR_A_SIGNAL_TO_LAND);
             let still_running = newcomer.try_wait().unwrap().is_none();
             newcomer.kill().unwrap();
             newcomer.wait().unwrap();
-            assert_eq!((stopped, still_running), (Ok(()), true));
+            still_running
+        }
+
+        #[test]
+        fn a_process_that_took_over_the_pid_before_the_stop_is_not_asked_to_end() {
+            let mut newcomer = Command::new("sleep").arg("60").spawn().unwrap();
+            let id = libc::pid_t::try_from(newcomer.id()).unwrap();
+            let earlier = Target { scope: Scope::Process, id, leader: ProcessState::Running { start_time: 0 } };
+            let stopped = end(earlier, Duration::ZERO, kernel::state);
+            assert_eq!((stopped, survives(&mut newcomer)), (Ok(()), true));
+        }
+
+        #[test]
+        fn a_process_that_took_over_the_pid_after_the_stop_was_asked_for_is_not_killed() {
+            let mut newcomer = Command::new("sh")
+                .args(["-c", "trap '' TERM; echo ready; exec sleep 60"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut ready = [0u8; READY.len()];
+            newcomer.stdout.as_mut().unwrap().read_exact(&mut ready).unwrap();
+            let id = libc::pid_t::try_from(newcomer.id()).unwrap();
+            let target = Target { scope: Scope::Process, id, leader: ProcessState::Running { start_time: 1 } };
+            let looks = Cell::new(0);
+            let taken_over_after_the_first_look = |_| {
+                looks.set(looks.get() + 1);
+                ProcessState::Running { start_time: looks.get() }
+            };
+            let stopped = end(target, Duration::ZERO, taken_over_after_the_first_look);
+            assert_eq!(&ready, READY);
+            assert_eq!((stopped, survives(&mut newcomer)), (Ok(()), true));
         }
     }
 }
