@@ -111,9 +111,16 @@ mod platform {
     }
 
     #[derive(Debug, Clone, Copy)]
-    enum Target {
-        Process(libc::pid_t),
-        Group(libc::pid_t),
+    enum Scope {
+        Process,
+        Group,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct Target {
+        scope: Scope,
+        id: libc::pid_t,
+        leader: ProcessState,
     }
 
     pub fn spawn_detached(spec: &SpawnSpec) -> Result<u32, SpawnError> {
@@ -243,13 +250,13 @@ mod platform {
 
     pub fn stop(pid: u32, grace: Duration) -> Result<(), String> {
         let target = signalable(pid).ok_or_else(|| format!("{pid} is not a process LocalBar can stop"))?;
-        end(Target::Process(target), grace)
+        end(Target::found(Scope::Process, target), grace)
     }
 
     pub fn stop_group(group: u32, grace: Duration) -> Result<(), String> {
         let target = signalable_group(group, own_group())
             .ok_or_else(|| format!("{group} is not a process group LocalBar can stop"))?;
-        end(Target::Group(target), grace)
+        end(Target::found(Scope::Group, target), grace)
     }
 
     fn end(target: Target, grace: Duration) -> Result<(), String> {
@@ -268,20 +275,32 @@ mod platform {
     }
 
     impl Target {
+        fn found(scope: Scope, id: libc::pid_t) -> Self {
+            Self { scope, id, leader: kernel::state(id) }
+        }
+
         fn send(self, signal: libc::c_int) {
-            let id = match self {
-                Target::Process(pid) => pid,
-                Target::Group(group) => -group,
+            let id = match self.scope {
+                Scope::Process => self.id,
+                Scope::Group => -self.id,
             };
             // SAFETY: kill(2) touches no memory; signalable() and signalable_group() have excluded init, our own group and "everything".
             unsafe { libc::kill(id, signal) };
         }
 
         fn is_gone(self) -> Result<bool, String> {
-            match self {
-                Target::Process(pid) => Ok(!is_running(pid)),
-                Target::Group(group) => group_members(group.unsigned_abs()).map(|members| members.is_empty()),
+            if self.id_was_reused(kernel::state(self.id)) {
+                return Ok(true);
             }
+            match self.scope {
+                Scope::Process => Ok(!is_running(self.id)),
+                Scope::Group => group_members(self.id.unsigned_abs()).map(|members| members.is_empty()),
+            }
+        }
+
+        fn id_was_reused(self, now: ProcessState) -> bool {
+            let someone_runs = matches!(now, ProcessState::Running { .. });
+            someone_runs && self.leader != ProcessState::Hidden && self.leader != now
         }
 
         fn goes_within(self, limit: Duration) -> Result<bool, String> {
@@ -298,9 +317,9 @@ mod platform {
 
     impl std::fmt::Display for Target {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            match self {
-                Target::Process(pid) => write!(f, "process {pid}"),
-                Target::Group(group) => write!(f, "process group {group}"),
+            match self.scope {
+                Scope::Process => write!(f, "process {}", self.id),
+                Scope::Group => write!(f, "process group {}", self.id),
             }
         }
     }
@@ -321,6 +340,29 @@ mod platform {
                 assert_eq!(signalable_group(group, OWN_GROUP), None, "{group}");
             }
             assert_eq!(signalable_group(501, OWN_GROUP), Some(501));
+        }
+
+        #[test]
+        fn a_pid_that_now_belongs_to_a_later_process_is_not_the_one_being_stopped() {
+            let [earlier, later] = [1, 2].map(|start_time| ProcessState::Running { start_time });
+            let reused = |leader, now| Target { scope: Scope::Group, id: 500, leader }.id_was_reused(now);
+            assert!(reused(earlier, later));
+            assert!(reused(ProcessState::Gone, later));
+            assert!(!reused(earlier, earlier));
+            assert!(!reused(earlier, ProcessState::Gone));
+            assert!(!reused(ProcessState::Hidden, ProcessState::Hidden));
+        }
+
+        #[test]
+        fn a_process_that_took_over_the_pid_is_neither_waited_for_nor_killed() {
+            let mut newcomer = Command::new("sleep").arg("60").spawn().unwrap();
+            let id = libc::pid_t::try_from(newcomer.id()).unwrap();
+            let earlier = Target { scope: Scope::Process, id, leader: ProcessState::Running { start_time: 0 } };
+            let stopped = end(earlier, Duration::ZERO);
+            let still_running = newcomer.try_wait().unwrap().is_none();
+            newcomer.kill().unwrap();
+            newcomer.wait().unwrap();
+            assert_eq!((stopped, still_running), (Ok(()), true));
         }
     }
 }
