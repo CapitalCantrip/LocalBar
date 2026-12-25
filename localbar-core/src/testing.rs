@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 
 use uuid::Uuid;
 
@@ -193,12 +193,12 @@ impl ServerDriver for MockDriver {
 }
 
 pub struct HandClock {
-    now: Mutex<Instant>,
+    now: Mutex<SystemTime>,
 }
 
 impl Default for HandClock {
     fn default() -> Self {
-        Self { now: Mutex::new(Instant::now()) }
+        Self { now: Mutex::new(SystemTime::now()) }
     }
 }
 
@@ -209,7 +209,7 @@ impl HandClock {
 }
 
 impl Clock for HandClock {
-    fn now(&self) -> Instant {
+    fn now(&self) -> SystemTime {
         *self.now.lock().unwrap()
     }
 }
@@ -242,6 +242,7 @@ pub struct FakeProcessHost {
     processes: Mutex<FakeProcesses>,
     during_spawn: Interruption,
     during_stop: Interruption,
+    during_listener_lookup: Interruption,
 }
 
 fn interrupt(interruption: &Interruption) {
@@ -294,6 +295,10 @@ impl FakeProcessHost {
 
     pub fn during_next_stop(&self, action: impl FnOnce() + Send + 'static) {
         *self.during_stop.lock().unwrap() = Some(Box::new(action));
+    }
+
+    pub fn during_next_listener_lookup(&self, action: impl FnOnce() + Send + 'static) {
+        *self.during_listener_lookup.lock().unwrap() = Some(Box::new(action));
     }
 
     pub fn make_unstoppable(&self) {
@@ -361,6 +366,7 @@ impl ProcessHost for FakeProcessHost {
     }
 
     fn listener_on(&self, port: u16) -> Option<u32> {
+        interrupt(&self.during_listener_lookup);
         self.processes.lock().unwrap().listeners.get(&port).copied()
     }
 

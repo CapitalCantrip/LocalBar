@@ -16,10 +16,6 @@ use localbar_core::host::{exec_path, OsProcessHost};
 use localbar_core::manager::{InstanceManager, InstanceSnapshot, ManagerParts, StartOutcome, StopOutcome, SystemClock};
 use localbar_core::persistence::{default_data_dir, ReadOnlyPersistence, STATE_FILE_NAME};
 use localbar_core::registry::InstanceRegistry;
-use localbar_core::types::ServerType;
-
-const LOADING_LIMIT: &str =
-    "While it loads, `localbar status` shows it as Stopped and `localbar stop` can't reach it; don't start it again.";
 
 #[derive(Parser)]
 #[command(name = "localbar", version, about = "Start, stop and check your local LLM servers")]
@@ -113,7 +109,7 @@ fn start(manager: &InstanceManager, wanted: &str) -> Result<String, String> {
     Ok(match manager.start(instance.id)? {
         StartOutcome::Launched { pid, log_file } => {
             format!(
-                "Launched \"{name}\" on port {} (PID {pid}). {LOADING_LIMIT}\nLog: {}",
+                "Launched \"{name}\" on port {} (PID {pid}). `localbar status` shows when it has loaded.\nLog: {}",
                 instance.port,
                 log_file.display()
             )
@@ -128,19 +124,13 @@ fn stop(manager: &InstanceManager, wanted: &str) -> Result<String, String> {
     let instance = find(manager, wanted)?;
     Ok(match manager.stop(instance.id)? {
         StopOutcome::Stopped => format!("Stopped \"{}\".", instance.name),
-        StopOutcome::NotRunning if instance.server_type == ServerType::External => {
-            format!("Nothing to stop: \"{}\" isn't running.", instance.name)
-        }
-        StopOutcome::NotRunning => format!(
-            "Nothing to stop: no server for \"{}\" is listening on port {}. If you just started it, it may still be loading; try again once `localbar status` shows Running.",
-            instance.name, instance.port
-        ),
+        StopOutcome::NotRunning => format!("Nothing to stop: \"{}\" isn't running.", instance.name),
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use localbar_core::types::ServerInstanceConfig;
+    use localbar_core::types::{ServerInstanceConfig, ServerType};
 
     use super::*;
 
