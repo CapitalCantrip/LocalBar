@@ -108,21 +108,23 @@ impl Bench {
         self.save(&[self.config.clone(), config]);
     }
 
-    fn change_types(&mut self, first: ServerType, second: Option<(&str, ServerType)>) {
-        self.config.server_type = first;
-        let second = second.map(|(name, server_type)| {
-            let mut config = ServerInstanceConfig::new(name, server_type, self.config.port, "ollama");
-            config.selected_model_key = self.config.selected_model_key.clone();
-            config
-        });
-        let configs: Vec<ServerInstanceConfig> = [self.config.clone()].into_iter().chain(second).collect();
+    fn put_on_one_port(&self, instances: &[(&str, ServerType)]) {
+        let configs: Vec<ServerInstanceConfig> = instances
+            .iter()
+            .map(|(name, server_type)| {
+                let executable = self.config.executable_path.clone();
+                let mut config = ServerInstanceConfig::new(*name, *server_type, self.config.port, executable);
+                config.selected_model_key = self.config.selected_model_key.clone();
+                config
+            })
+            .collect();
         self.save(&configs);
     }
 
     fn run_server_by_hand(&self, file_name: &str) -> Child {
         let program = self.folder.path().join(file_name);
         if !program.exists() {
-            std::fs::copy(&self.config.executable_path, &program).unwrap();
+            std::fs::hard_link(&self.config.executable_path, &program).unwrap();
         }
         let port = self.config.port;
         let server = Command::new(program).args(["--port", &port.to_string()]).stdout(Stdio::null()).spawn().unwrap();
@@ -307,8 +309,8 @@ fn a_server_run_by_hand_is_stopped() {
 #[test]
 fn a_server_localbar_does_not_recognise_is_left_running_and_the_stop_fails() {
     for (server_type, file_name) in [(ServerType::MlxLm, UNRECOGNISED), (ServerType::External, RECOGNISED)] {
-        let mut bench = Bench::new();
-        bench.change_types(server_type, None);
+        let bench = Bench::new();
+        bench.put_on_one_port(&[("Fake", server_type)]);
         let mut server = bench.run_server_by_hand(file_name);
         let message = bench.fails(&["stop", "Fake"]);
         assert!(message.contains("LocalBar didn't start this server, so it wasn't stopped"), "{message}");
@@ -347,8 +349,8 @@ fn a_server_two_instances_could_own_is_left_running_and_the_stop_says_why() {
 
 #[test]
 fn a_server_run_by_hand_belongs_to_the_one_instance_on_its_port_of_its_type() {
-    let mut bench = Bench::new();
-    bench.change_types(ServerType::MlxLm, Some(("Other", ServerType::Ollama)));
+    let bench = Bench::new();
+    bench.put_on_one_port(&[("Fake", ServerType::MlxLm), ("Other", ServerType::Ollama)]);
     let mut server = bench.run_server_by_hand(RECOGNISED);
     assert!(bench.fails(&["start", "Other"]).contains("is in use by \"Fake\""));
     let status = bench.succeeds(&["status"]);
@@ -356,6 +358,17 @@ fn a_server_run_by_hand_belongs_to_the_one_instance_on_its_port_of_its_type() {
     assert!(bench.succeeds(&["stop", "Other"]).contains("Nothing to stop"));
     assert!(server.try_wait().unwrap().is_none());
     assert!(bench.succeeds(&["stop", "Fake"]).contains("Stopped"));
+}
+
+#[test]
+fn no_instance_is_named_when_two_could_own_the_server_on_the_port() {
+    let bench = Bench::new();
+    bench.put_on_one_port(&[("Fake", ServerType::MlxLm), ("Second", ServerType::MlxLm), ("Other", ServerType::Ollama)]);
+    let mut server = bench.run_server_by_hand(RECOGNISED);
+    let output = bench.localbar(&["start", "Other"]);
+    let said = text(&output.stdout) + &text(&output.stderr);
+    assert!(!said.contains("\"Fake\"") && !said.contains("\"Second\""), "{said}");
+    assert!(server.try_wait().unwrap().is_none());
 }
 
 #[test]
