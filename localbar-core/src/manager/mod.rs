@@ -496,11 +496,7 @@ impl InstanceManager {
 
     fn reap(&self, id: Uuid) {
         let launched = self.lock().launched.get(&id).copied();
-        let Some(pid) = launched.filter(|pid| !self.host.alive(*pid)) else { return };
-        let mut state = self.lock();
-        if state.launched.get(&id) == Some(&pid) {
-            state.launched.remove(&id);
-        }
+        launched.map(|pid| self.host.alive(pid));
     }
 
     fn observe(&self, subject: &Subject) -> Result<Observation, String> {

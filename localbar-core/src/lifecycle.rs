@@ -168,6 +168,7 @@ pub fn recognised_pid(driver: &dyn ServerDriver, listener: Option<&Listener>) ->
 }
 
 fn adopt_as_running(reg: &mut InstanceRegistry, id: Uuid, listener_pid: Option<u32>) -> Vec<LifecycleEvent> {
+    reg.consume_start_time(id);
     if let Some(pid) = listener_pid {
         reg.set_adopted_pid(id, pid);
     }
@@ -486,6 +487,7 @@ pub fn finish_stop<T>(reg: &mut InstanceRegistry, id: Uuid, result: &Result<T, S
 }
 
 pub fn fail_start(reg: &mut InstanceRegistry, id: Uuid, kind: InstanceErrorKind, message: &str) -> Vec<LifecycleEvent> {
+    reg.consume_start_time(id);
     error_events(reg, id, kind, message)
 }
 

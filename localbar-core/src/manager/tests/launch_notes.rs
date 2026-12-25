@@ -52,6 +52,11 @@ fn launches<E>(outcomes: &[Result<StartOutcome, E>]) -> usize {
     outcomes.iter().filter(|outcome| matches!(outcome, Ok(StartOutcome::Launched { .. }))).count()
 }
 
+fn loading_times(manager: &InstanceManager) -> Option<Vec<f64>> {
+    let key = crate::types::ModelMemoryKey { server_type: ServerType::MlxLm, model_key: "model-a".into() };
+    manager.lock().registry.get_model_memory(&key).map(|memory| memory.restart_duration_samples.clone())
+}
+
 #[test]
 fn a_launch_note_records_the_server_and_when_it_was_launched() {
     let (b, id) = one_server();
@@ -459,9 +464,29 @@ fn the_time_to_load_is_remembered_by_the_process_that_launched_the_server_and_on
         manager.refresh();
         manager.refresh();
     }
-    let samples = |manager: &InstanceManager| {
-        let key = crate::types::ModelMemoryKey { server_type: ServerType::MlxLm, model_key: "model-a".into() };
-        manager.lock().registry.get_model_memory(&key).map(|memory| memory.restart_duration_samples.clone())
-    };
-    assert_eq!((samples(&b.manager), samples(&other)), (Some(vec![3.0]), None));
+    assert_eq!((loading_times(&b.manager), loading_times(&other)), (Some(vec![3.0]), None));
+}
+
+#[test]
+fn a_failed_start_does_not_claim_the_loading_time_of_another_process_launch() {
+    let (b, id) = one_server();
+    b.host.fail_next_spawn(SpawnError::Failed("no".into()));
+    b.manager.start(id).unwrap_err();
+    b.another_manager().start(id).unwrap();
+    b.manager.refresh();
+    b.become_healthy(note_of(&b, id).pid);
+    b.manager.refresh();
+    assert_eq!((b.phase(id), loading_times(&b.manager)), (InstancePhase::Running, None));
+}
+
+#[test]
+fn stopping_a_noted_server_does_not_first_wait_for_it_to_answer() {
+    let (b, id) = one_server();
+    let pid = b.launch(id);
+    b.become_healthy(pid);
+    let asked = Arc::new(Mutex::new(false));
+    let flag = asked.clone();
+    b.host.during_next_listener_lookup(move || *flag.lock().unwrap() = true);
+    assert_eq!(b.manager.stop(id), Ok(StopOutcome::Stopped));
+    assert!(!*asked.lock().unwrap());
 }
