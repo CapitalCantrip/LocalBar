@@ -15,8 +15,8 @@ use uuid::Uuid;
 use crate::driver::{HealthStatus, LaunchPlan, ServerDriver};
 use crate::host::{ProcessHost, SpawnError, SpawnSpec};
 use crate::lifecycle::{
-    self, LifecycleEvent, Listener, ListenerOwner, LiveServer, NoteSeen, NotedServer, PortProbe, SharedPort, Sighting,
-    StopKill,
+    self, EarlierLook, LifecycleEvent, Listener, ListenerOwner, LiveServer, NoteSeen, NotedServer, PortProbe,
+    SharedPort, Sighting, StopKill,
 };
 use crate::net::is_local_ip;
 use crate::registry::InstanceRegistry;
@@ -163,6 +163,11 @@ enum StopTarget {
     OnSharedPort(SharedPort),
 }
 
+struct StopAttempt {
+    found_by_port: bool,
+    result: Result<StopOutcome, StopFailure>,
+}
+
 struct StopFailure {
     reason: String,
     server_survived: bool,
@@ -252,7 +257,7 @@ impl InstanceManager {
         if !matches!(self.live_note(&subject), Ok(Some(_))) {
             self.change_saved_elsewhere(id).unwrap_or_default().map_or(Ok(()), Err)?;
         }
-        self.stop_server(&subject, &held).map_err(|failure| failure.reason)
+        self.stop_server(&subject, &held).result.map_err(|failure| failure.reason)
     }
 
     pub fn refresh(&self) {
@@ -588,21 +593,25 @@ impl InstanceManager {
         Duration::from_secs_f64(plan.grace_secs.max(0.0))
     }
 
-    fn stop_server(&self, subject: &Subject, held: &HeldPorts) -> Result<StopOutcome, StopFailure> {
+    fn stop_server(&self, subject: &Subject, held: &HeldPorts) -> StopAttempt {
         let id = subject.config.id;
         let grace = self.begin_stop(id, &*subject.driver);
         let target = self.stop_target(subject, held);
+        let found_by_port = matches!(
+            target,
+            Ok(StopTarget::FoundListener(_) | StopTarget::OutOfReach | StopTarget::OnSharedPort(_))
+        );
         if let Ok(StopTarget::OnSharedPort(shared)) = target {
             let events = lifecycle::refuse_on_shared_port(&mut self.lock().registry, id, &shared);
             self.emit(events);
-            return Err(shared.message.into());
+            return StopAttempt { found_by_port, result: Err(shared.message.into()) };
         }
         let result =
             target.map_err(StopFailure::from).and_then(|target| self.end(&subject.config, target, grace, held));
         let shown = result.as_ref().map_err(|failure| failure.reason.clone());
         let events = lifecycle::finish_stop(&mut self.lock().registry, id, &shown);
         self.emit(events);
-        result
+        StopAttempt { found_by_port, result }
     }
 
     fn stop_target(&self, subject: &Subject, held: &HeldPorts) -> Result<StopTarget, String> {
@@ -660,33 +669,35 @@ impl InstanceManager {
 
     fn stop_before_removal(&self, subject: &Subject, held: &HeldPorts) -> Option<(LiveServer, StopFailure)> {
         let ServerInstanceConfig { id, port, .. } = subject.config;
-        let was_stopped = self.shows_stopped(id);
-        if was_stopped && self.server_left(subject, was_stopped).is_none() {
+        let before_stop = self.earlier_look(id);
+        if before_stop.was_stopped && self.server_left(subject, before_stop).is_none() {
             return None;
         }
         let noted_port = self.live_note(subject).ok().flatten().map(|(note, _)| note.port);
-        let stopped = self.stop_server(subject, held);
+        let StopAttempt { found_by_port, result: stopped } = self.stop_server(subject, held);
         if matches!(stopped, Ok(StopOutcome::Stopped)) {
             return None;
         }
         let survivor = stopped.as_ref().is_err_and(|failure| failure.server_survived);
         let unseen = survivor.then_some(LiveServer { port: noted_port.unwrap_or(port), listening: false });
-        let left = self.server_left_now(id, was_stopped).or(unseen)?;
+        let earlier = EarlierLook { stop_found_server: found_by_port, ..before_stop };
+        let left = self.server_left_now(id, earlier).or(unseen)?;
         Some((left, stopped.err().unwrap_or_else(|| lifecycle::not_started_here_message(left.port).into())))
     }
 
-    fn shows_stopped(&self, id: Uuid) -> bool {
-        self.lock().registry.get_phase(id) == Some(&InstancePhase::Stopped)
+    fn earlier_look(&self, id: Uuid) -> EarlierLook {
+        let was_stopped = self.lock().registry.get_phase(id) == Some(&InstancePhase::Stopped);
+        EarlierLook { was_stopped, stop_found_server: false }
     }
 
-    fn server_left_now(&self, id: Uuid, was_stopped: bool) -> Option<LiveServer> {
-        self.server_left(&self.subject(id).ok()?, was_stopped)
+    fn server_left_now(&self, id: Uuid, earlier: EarlierLook) -> Option<LiveServer> {
+        self.server_left(&self.subject(id).ok()?, earlier)
     }
 
-    fn server_left(&self, subject: &Subject, was_stopped: bool) -> Option<LiveServer> {
+    fn server_left(&self, subject: &Subject, earlier: EarlierLook) -> Option<LiveServer> {
         let ServerInstanceConfig { id, port, .. } = subject.config;
         match self.sight(subject) {
-            Ok(seen) => lifecycle::live_server(&self.lock().registry, id, &*subject.driver, &seen, was_stopped),
+            Ok(seen) => lifecycle::live_server(&self.lock().registry, id, &*subject.driver, &seen, earlier),
             Err(_) => Some(LiveServer { port, listening: false }),
         }
     }
@@ -695,7 +706,7 @@ impl InstanceManager {
         let on_port = |c: &&ServerInstanceConfig| c.port == server.port && same_machine(&c.host, host);
         let others: Vec<ServerInstanceConfig> =
             self.lock().registry.all_configs().filter(on_port).cloned().collect();
-        let shows = |c: &ServerInstanceConfig| self.server_left_now(c.id, self.shows_stopped(c.id)) == Some(server);
+        let shows = |c: &ServerInstanceConfig| self.server_left_now(c.id, self.earlier_look(c.id)) == Some(server);
         others.into_iter().filter(shows).map(|c| c.name).collect()
     }
 

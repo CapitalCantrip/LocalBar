@@ -26,6 +26,19 @@ impl Bench {
         assert_eq!((left.name.as_str(), left.stop_failure), ("Work", None));
         (left.port, left.others)
     }
+
+    fn falls_silent_once_its_stop_has_begun(&self) {
+        self.falls_silent_during_its_stop_and_then(|| {});
+    }
+
+    fn falls_silent_during_its_stop_and_then(&self, after_the_stop: impl FnOnce() + Send + 'static) {
+        self.manager.refresh();
+        let (health, next_event) = (self.health.clone(), self.during_event.clone());
+        self.during_next_event(move || {
+            *health.lock().unwrap() = HealthStatus::Unreachable;
+            *next_event.lock().unwrap() = Some(Box::new(after_the_stop));
+        });
+    }
 }
 
 #[test]
@@ -217,11 +230,14 @@ fn a_server_that_is_gone_is_not_reported_as_running_because_its_note_could_not_b
 
     const FOLDER_NOTHING_CAN_BE_DELETED_FROM: u32 = 0o500;
     const ORDINARY_FOLDER: u32 = 0o755;
-    for crashed in [true, false] {
+    for (crashed, silent_stranger) in [(true, false), (false, false), (true, true), (false, true)] {
         let (b, id) = one_server();
         let pid = b.launch(id);
         if crashed {
             b.crash(pid);
+        }
+        if silent_stranger {
+            b.unrelated_listener();
         }
         let notes = b.data.path().join(NOTE_FOLDER);
         let set_mode = |mode| std::fs::set_permissions(&notes, std::fs::Permissions::from_mode(mode)).unwrap();
@@ -384,4 +400,102 @@ fn a_removal_that_cannot_tell_whose_server_is_on_the_port_says_one_is_still_runn
     let left = b.removed_with_server_left(id);
     assert_eq!((left.name.as_str(), left.port), ("Work", PORT));
     assert!(b.signalled_nothing());
+}
+
+#[test]
+fn a_server_localbar_does_not_recognise_that_answers_the_stop_and_then_falls_silent_is_reported() {
+    let (b, id) = one_server();
+    let server = b.unrelated_listener();
+    b.answer(HealthStatus::Healthy);
+    b.falls_silent_once_its_stop_has_begun();
+    let left = b.removed_with_server_left(id);
+    assert_eq!((left.name.as_str(), left.port), ("Work", PORT));
+    assert!(left.reason.contains("LocalBar didn't start this server"), "{}", left.reason);
+    assert!(b.signalled_nothing() && b.host.alive(server));
+}
+
+#[test]
+fn a_server_on_a_shared_port_that_answers_the_stop_and_then_falls_silent_is_reported() {
+    let (b, work, _) = two_mlx_servers();
+    let server = b.unrelated_listener();
+    b.answer(HealthStatus::Healthy);
+    b.falls_silent_once_its_stop_has_begun();
+    let left = b.removed_with_server_left(work);
+    assert!(left.reason.contains("LocalBar can't tell which one it belongs to"), "{}", left.reason);
+    assert!(b.signalled_nothing() && b.host.alive(server));
+}
+
+#[test]
+fn a_silent_worker_that_keeps_the_port_after_its_server_was_stopped_is_reported() {
+    let (b, id) = one_server();
+    let server = b.server_started_by_hand(PORT);
+    let worker = b.host.add_child(server, "python3 worker");
+    let (host, recognises) = (b.host.clone(), b.recognises.clone());
+    b.host.during_next_stop(move || {
+        host.listen(worker, PORT);
+        *recognises.lock().unwrap() = false;
+    });
+    let left = b.removed_with_server_left(id);
+    assert!(left.reason.contains("still in use"), "{}", left.reason);
+    assert_eq!(b.host.stopped(), vec![server]);
+    assert!(b.host.alive(worker));
+}
+
+#[test]
+fn a_server_too_busy_for_the_stops_check_of_its_port_is_reported_if_the_port_is_open_afterwards() {
+    let (b, id) = one_server();
+    b.answer(HealthStatus::Healthy);
+    let host = b.host.clone();
+    b.falls_silent_during_its_stop_and_then(move || host.open_with_no_visible_owner(PORT));
+    let left = b.removed_with_server_left(id);
+    assert!(left.reason.contains("LocalBar didn't start this server"), "{}", left.reason);
+    assert_eq!(b.events.lock().unwrap().last(), Some(&InstancePhase::Stopped));
+}
+
+#[test]
+fn a_server_localbar_could_not_stop_is_not_reported_once_its_port_has_closed() {
+    let (b, id) = one_server();
+    b.unrelated_listener();
+    b.answer(HealthStatus::Healthy);
+    let host = b.host.clone();
+    b.falls_silent_during_its_stop_and_then(move || host.close(PORT));
+    b.assert_removed_with_nothing_left(id);
+    let last = b.events.lock().unwrap().last().cloned();
+    assert!(matches!(last, Some(InstancePhase::Error(e)) if e.kind == InstanceErrorKind::StopFailed));
+}
+
+#[test]
+fn a_stopped_external_instance_whose_server_answers_the_removal_and_then_falls_silent_is_reported() {
+    let b = bench(&[instance("Work", ServerType::External, PORT)]);
+    b.unrelated_listener();
+    b.falls_silent_once_its_stop_has_begun();
+    let health = b.health.clone();
+    let answering_after_the_refresh = Mutex::new(Some(HealthStatus::Healthy));
+    *b.during_health_check.lock().unwrap() = Arc::new(move || {
+        if let Some(answer) = answering_after_the_refresh.lock().unwrap().take() {
+            *health.lock().unwrap() = answer;
+        }
+    });
+    b.removed_with_server_left(b.configs[0].id);
+}
+
+#[test]
+fn a_server_that_falls_silent_is_left_to_an_external_instance_that_shows_it() {
+    let (b, work, _) = pair([ServerType::MlxLm, ServerType::External], PORT);
+    b.unrelated_listener();
+    b.answer(HealthStatus::Healthy);
+    b.falls_silent_once_its_stop_has_begun();
+    assert_eq!(b.removed_with_server_left_to_others(work), (PORT, vec!["Personal".to_string()]));
+}
+
+#[test]
+fn a_port_that_another_instances_server_has_since_taken_is_not_reported() {
+    let (b, work, personal) = two_mlx_servers();
+    let theirs = b.launch(personal);
+    b.unrelated_listener();
+    b.answer(HealthStatus::Healthy);
+    let host = b.host.clone();
+    b.falls_silent_during_its_stop_and_then(move || host.listen(theirs, PORT));
+    b.assert_removed_with_nothing_left(work);
+    assert!(b.signalled_nothing() && b.host.alive(theirs));
 }

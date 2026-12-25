@@ -468,22 +468,29 @@ pub struct LiveServer {
     pub listening: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EarlierLook {
+    pub was_stopped: bool,
+    pub stop_found_server: bool,
+}
+
 pub fn live_server(
     reg: &InstanceRegistry,
     id: Uuid,
     driver: &dyn ServerDriver,
     seen: &Sighting,
-    was_stopped: bool,
+    earlier: EarlierLook,
 ) -> Option<LiveServer> {
     if let NoteSeen::Live(server) = &seen.note {
         return Some(LiveServer { port: server.port, listening: seen.owner == ListenerOwner::ThisInstance });
     }
-    let alive = if driver.manages_lifecycle() {
+    let shows_server = if driver.manages_lifecycle() {
         unnoted_phase(driver, seen) != InstancePhase::Stopped
     } else {
-        seen.port.health != HealthStatus::Unreachable || (seen.port.port_open && !was_stopped)
+        seen.port.health != HealthStatus::Unreachable || (seen.port.port_open && !earlier.was_stopped)
     };
-    alive.then_some(LiveServer { port: reg.get_config(id)?.port, listening: true })
+    let may_be_silent = earlier.stop_found_server && !nothing_of_its_own_listens(seen);
+    (shows_server || may_be_silent).then_some(LiveServer { port: reg.get_config(id)?.port, listening: true })
 }
 
 pub fn refuse_move_with_live_server(
