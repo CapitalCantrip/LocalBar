@@ -425,7 +425,7 @@ fn phase_seen(reg: &InstanceRegistry, id: Uuid, driver: &dyn ServerDriver, seen:
     }
 }
 
-pub(crate) fn nothing_of_its_own_listens(seen: &Sighting) -> bool {
+fn nothing_of_its_own_listens(seen: &Sighting) -> bool {
     !seen.port.port_open || matches!(seen.owner, ListenerOwner::AnotherInstance(_))
 }
 
@@ -453,6 +453,30 @@ fn unnoted_phase(reg: &InstanceRegistry, id: Uuid, driver: &dyn ServerDriver, se
         return InstancePhase::Stopped;
     }
     shared_port_error(reg, id).unwrap_or(InstancePhase::Running)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveServer {
+    pub port: u16,
+    pub listening: bool,
+}
+
+pub fn live_server(
+    reg: &InstanceRegistry,
+    id: Uuid,
+    driver: &dyn ServerDriver,
+    seen: &Sighting,
+    was_stopped: bool,
+) -> Option<LiveServer> {
+    if let NoteSeen::Live(server) = &seen.note {
+        return Some(LiveServer { port: server.port, listening: seen.owner == ListenerOwner::ThisInstance });
+    }
+    let alive = if driver.manages_lifecycle() {
+        unnoted_phase(reg, id, driver, seen) != InstancePhase::Stopped
+    } else {
+        seen.port.health != HealthStatus::Unreachable || (seen.port.port_open && !was_stopped)
+    };
+    alive.then_some(LiveServer { port: reg.get_config(id)?.port, listening: true })
 }
 
 pub fn refuse_move_with_live_server(

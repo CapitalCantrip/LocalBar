@@ -1,5 +1,5 @@
 use super::launch_notes::{in_background, FINISH_WAIT, LONG_ENOUGH_TO_FINISH_IF_NOTHING_BLOCKS};
-use super::refresh::{pair, two_mlx_servers, ANOTHER_MACHINE, OLLAMA_PORT, SHARED_PORT_MESSAGE};
+use super::refresh::{pair, two_mlx_servers, ANOTHER_MACHINE, OLLAMA_PORT};
 use super::*;
 
 const PID_NOBODY_CAN_LOOK_UP: u32 = 999_999;
@@ -18,6 +18,13 @@ impl Bench {
         let Ok(Removal::ServerLeftRunning(left)) = self.manager.remove(id) else { panic!("no server reported") };
         assert!(!self.manages(id));
         left
+    }
+
+    fn removed_with_server_left_to_others(&self, id: Uuid) -> (u16, Vec<String>) {
+        let Ok(Removal::ServerLeftToOthers(left)) = self.manager.remove(id) else { panic!("no other instance named") };
+        assert!(!self.manages(id));
+        assert_eq!(left.name, "Work");
+        (left.port, left.others)
     }
 }
 
@@ -122,10 +129,10 @@ fn removing_an_instance_whose_server_will_not_stop_names_the_port_that_server_wa
 }
 
 #[test]
-fn removing_an_instance_on_a_shared_port_leaves_the_server_and_says_so() {
+fn removing_an_instance_on_a_shared_port_leaves_the_server_to_the_other_instance_and_says_so() {
     let (b, work, personal) = pair([ServerType::Ollama, ServerType::Ollama], OLLAMA_PORT);
     let server = b.server_started_by_hand(OLLAMA_PORT);
-    assert_eq!(b.removed_with_server_left(work).reason, SHARED_PORT_MESSAGE);
+    assert_eq!(b.removed_with_server_left_to_others(work), (OLLAMA_PORT, vec!["Personal".to_string()]));
     assert!(b.signalled_nothing() && b.host.alive(server));
     assert_eq!(b.refreshed(personal), InstancePhase::Running);
 }
@@ -140,6 +147,22 @@ fn the_message_about_a_server_left_running_says_what_the_user_must_do() {
 }
 
 #[test]
+fn the_message_about_a_server_left_to_other_instances_names_them() {
+    let left = |others: &[&str]| {
+        let others = others.iter().map(|name| name.to_string()).collect();
+        SharedServer { name: "Work".into(), port: PORT, others }.to_string()
+    };
+    assert_eq!(
+        left(&["Personal"]),
+        "\"Work\" was removed. The server on port 8080 is still running. \"Personal\" uses that port too, so it may be that instance's server."
+    );
+    assert_eq!(
+        left(&["Personal", "Third"]),
+        "\"Work\" was removed. The server on port 8080 is still running. \"Personal\", \"Third\" use that port too, so it may be one of theirs."
+    );
+}
+
+#[test]
 fn a_server_that_answers_on_another_machine_is_reported_even_if_its_port_cannot_be_probed() {
     for server_type in [ServerType::External, ServerType::MlxLm] {
         let mut config = instance("Work", server_type, PORT);
@@ -149,6 +172,152 @@ fn a_server_that_answers_on_another_machine_is_reported_even_if_its_port_cannot_
         let left = b.removed_with_server_left(config.id);
         assert!(left.reason.contains("LocalBar didn't start this server"), "{}", left.reason);
     }
+}
+
+#[test]
+fn an_external_server_that_answers_with_an_error_or_stopped_answering_is_still_reported() {
+    let b = bench(&[instance("Work", ServerType::External, PORT)]);
+    b.unrelated_listener();
+    b.answer(HealthStatus::Unhealthy("503".into()));
+    b.removed_with_server_left(b.configs[0].id);
+
+    let b = bench(&[instance("Work", ServerType::External, PORT)]);
+    b.unrelated_listener();
+    b.answer(HealthStatus::Healthy);
+    b.manager.refresh();
+    b.answer(HealthStatus::Unreachable);
+    b.removed_with_server_left(b.configs[0].id);
+}
+
+#[test]
+fn a_stopped_external_instance_beside_a_silent_stranger_is_simply_removed() {
+    let b = bench(&[instance("Work", ServerType::External, PORT)]);
+    b.unrelated_listener();
+    b.assert_removed_with_nothing_left(b.configs[0].id);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_server_that_is_gone_is_not_reported_as_running_because_its_note_could_not_be_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const FOLDER_NOTHING_CAN_BE_DELETED_FROM: u32 = 0o500;
+    const ORDINARY_FOLDER: u32 = 0o755;
+    for crashed in [true, false] {
+        let (b, id) = one_server();
+        let pid = b.launch(id);
+        if crashed {
+            b.crash(pid);
+        }
+        let notes = b.data.path().join(NOTE_FOLDER);
+        let set_mode = |mode| std::fs::set_permissions(&notes, std::fs::Permissions::from_mode(mode)).unwrap();
+        set_mode(FOLDER_NOTHING_CAN_BE_DELETED_FROM);
+        let removal = b.manager.remove(id);
+        set_mode(ORDINARY_FOLDER);
+        assert_eq!(removal, Ok(Removal::Removed));
+        assert!(b.note_file(id).exists() && !b.host.alive(pid));
+    }
+}
+
+#[test]
+fn a_server_that_will_not_stop_is_reported_even_if_it_let_go_of_its_port() {
+    let (b, id) = one_server();
+    let server = b.server_started_by_hand(PORT);
+    b.host.make_unstoppable();
+    let host = b.host.clone();
+    b.host.during_next_stop(move || host.close(PORT));
+    let left = b.removed_with_server_left(id);
+    assert!(left.reason.contains("survived SIGKILL"), "{}", left.reason);
+    assert!(b.host.alive(server));
+}
+
+#[test]
+fn a_server_that_came_straight_back_after_its_stop_is_reported() {
+    let (b, id) = one_server();
+    b.server_started_by_hand(PORT);
+    let host = b.host.clone();
+    b.host.during_next_stop(move || {
+        let restarted = host.add_process("mlx_lm.server");
+        host.listen(restarted, PORT);
+    });
+    assert!(b.removed_with_server_left(id).reason.contains("still in use"));
+}
+
+#[test]
+fn removing_an_external_instance_names_the_instance_that_manages_the_server_on_its_port() {
+    let (b, work, personal) = pair([ServerType::External, ServerType::MlxLm], PORT);
+    let server = b.launch(personal);
+    b.become_healthy(server);
+    assert_eq!(b.removed_with_server_left_to_others(work), (PORT, vec!["Personal".to_string()]));
+    assert!(b.signalled_nothing());
+    assert_eq!(b.refreshed(personal), InstancePhase::Running);
+}
+
+#[test]
+fn an_instance_with_the_same_port_number_on_another_machine_does_not_manage_the_server_left_here() {
+    let (work, mut other) = (instance("Work", ServerType::External, PORT), instance("Other", ServerType::External, PORT));
+    other.host = ANOTHER_MACHINE.into();
+    let b = bench(&[work.clone(), other]);
+    b.answer(HealthStatus::Healthy);
+    b.unrelated_listener();
+    b.removed_with_server_left(work.id);
+}
+
+#[test]
+fn a_loading_server_that_will_not_stop_is_not_left_to_an_instance_with_its_own_server_on_the_port() {
+    let (b, work, personal) = two_mlx_servers();
+    b.launch(work);
+    let server = b.server_started_by_hand(PORT);
+    b.answer(HealthStatus::Healthy);
+    b.host.make_unstoppable();
+    assert!(b.removed_with_server_left(work).reason.contains("survived SIGKILL"));
+    assert!(b.host.alive(server));
+    assert_eq!(b.refreshed(personal), InstancePhase::Running);
+}
+
+#[test]
+fn a_server_whose_launcher_exits_but_whose_group_will_not_stop_is_reported() {
+    let (b, id) = one_server();
+    let launcher = b.launch(id);
+    b.host.make_unstoppable();
+    let host = b.host.clone();
+    b.host.during_next_stop(move || host.exit(launcher));
+    let mut moved = b.configs[0].clone();
+    moved.port = 9000;
+    let Ok(Removal::ServerLeftRunning(left)) = b.another_manager_with(&[moved]).remove(id) else {
+        panic!("no server reported")
+    };
+    assert_eq!(left.port, PORT);
+    assert!(left.reason.contains("survived SIGKILL"), "{}", left.reason);
+}
+
+#[test]
+fn an_instance_that_shows_as_stopped_is_not_named_for_the_server_left_on_its_port() {
+    let (b, work, personal) = pair([ServerType::External, ServerType::External], PORT);
+    b.unrelated_listener();
+    b.answer(HealthStatus::Healthy);
+    b.manager.start(work).unwrap();
+    b.answer(HealthStatus::Unreachable);
+    b.removed_with_server_left(work);
+    assert_eq!(b.refreshed(personal), InstancePhase::Stopped);
+}
+
+#[test]
+fn an_instance_whose_server_stopped_answering_is_named_for_the_server_left_on_its_port() {
+    let (b, work, _) = pair([ServerType::External, ServerType::External], PORT);
+    b.unrelated_listener();
+    b.answer(HealthStatus::Healthy);
+    b.manager.refresh();
+    b.answer(HealthStatus::Unreachable);
+    assert_eq!(b.removed_with_server_left_to_others(work), (PORT, vec!["Personal".to_string()]));
+}
+
+#[test]
+fn a_server_nobody_can_identify_may_belong_to_another_instance_on_its_port() {
+    let (b, work, _) = two_mlx_servers();
+    b.host.listen(PID_NOBODY_CAN_LOOK_UP, PORT);
+    assert_eq!(b.removed_with_server_left_to_others(work), (PORT, vec!["Personal".to_string()]));
+    assert!(b.signalled_nothing());
 }
 
 #[test]
