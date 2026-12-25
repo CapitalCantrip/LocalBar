@@ -17,6 +17,7 @@ const MLX_LM_DISTRIBUTION: &str = "mlx-lm";
 const PYTHON_MODULE_FLAG: &str = "-m";
 const UVX_FROM_FLAG: &str = "--from";
 const PYTHON_EXECUTABLE_PREFIX: &str = "python";
+const MACOS_FRAMEWORK_PYTHON_SUFFIX: &str = "/Python.app/Contents/MacOS/Python";
 
 pub struct MLXLMDriver {
     pub search_paths: Vec<String>,
@@ -144,11 +145,16 @@ fn is_uvx_invocation(tokens: &[&str]) -> bool {
 
 fn is_script_invocation(tokens: &[&str]) -> bool {
     let script = match tokens.first() {
-        Some(first) if process_match::basename(first).starts_with(PYTHON_EXECUTABLE_PREFIX) => &tokens[1..],
+        Some(first) if is_python_interpreter(first) => &tokens[1..],
         _ => tokens,
     };
     process_match::executable_is(script, MLX_LM_SERVER_MODULE)
         || (process_match::executable_is(script, MLX_LM_PACKAGE_MODULE) && script.get(1) == Some(&MLX_LM_SERVER_SUBCOMMAND))
+}
+
+fn is_python_interpreter(executable: &str) -> bool {
+    process_match::basename(executable).starts_with(PYTHON_EXECUTABLE_PREFIX)
+        || executable.ends_with(MACOS_FRAMEWORK_PYTHON_SUFFIX)
 }
 
 fn build_launch_args(
@@ -443,6 +449,19 @@ mod tests {
         }
     }
 
+    const HOMEBREW_FRAMEWORK_PYTHON: &str = "/opt/homebrew/Cellar/python@3.11/3.11.15_4/Frameworks/Python.framework/Versions/3.11/Resources/Python.app/Contents/MacOS/Python";
+
+    #[test]
+    fn recognises_a_homebrew_server_run_by_the_macos_framework_python() {
+        for arguments in [
+            "/opt/homebrew/bin/mlx_lm.server --model mlx-community/Qwen3-4B-4bit --host 127.0.0.1 --port 8080",
+            "/opt/homebrew/bin/mlx_lm server --model m --port 8080",
+        ] {
+            let command_line = format!("{HOMEBREW_FRAMEWORK_PYTHON} {arguments}");
+            assert!(MLXLMDriver::default().recognises_process(&command_line), "{command_line}");
+        }
+    }
+
     #[test]
     fn does_not_recognise_non_mlx_lm_server_processes() {
         for command_line in [
@@ -456,6 +475,34 @@ mod tests {
             "",
         ] {
             assert!(!MLXLMDriver::default().recognises_process(command_line), "{command_line}");
+        }
+    }
+
+    #[test]
+    fn does_not_recognise_a_program_that_only_resembles_the_macos_framework_python() {
+        for executable in [
+            "/Applications/PythonRunner.app/Contents/MacOS/PythonRunner",
+            "/Library/Frameworks/Python.framework/Resources/Python.app/Contents/MacOS/PythonRunner",
+            "/Applications/MyPython.app/Contents/MacOS/Python",
+            "/Applications/Python.app/Contents/Resources/Python",
+            "/usr/local/bin/Python",
+        ] {
+            let command_line = format!("{executable} /opt/homebrew/bin/mlx_lm.server --model m --port 8080");
+            assert!(!MLXLMDriver::default().recognises_process(&command_line), "{command_line}");
+        }
+    }
+
+    #[test]
+    fn does_not_recognise_the_macos_framework_python_running_something_else() {
+        for arguments in [
+            "-m http.server 8090",
+            "-m http.server --directory /opt/homebrew/bin/mlx_lm.server",
+            "/tmp/other.py /opt/homebrew/bin/mlx_lm.server --model m",
+            "/opt/homebrew/bin/mlx_lm.generate --model m",
+            "/opt/homebrew/bin/mlx_lm generate --model m",
+        ] {
+            let command_line = format!("{HOMEBREW_FRAMEWORK_PYTHON} {arguments}");
+            assert!(!MLXLMDriver::default().recognises_process(&command_line), "{command_line}");
         }
     }
 
