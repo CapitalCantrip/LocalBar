@@ -3,6 +3,7 @@ use std::sync::mpsc;
 use super::*;
 
 const OLLAMA_PORT: u16 = 11434;
+const ANOTHER_MACHINE: &str = "192.0.2.1";
 const LOCK_WAIT: Duration = Duration::from_secs(20);
 const SHARED_PORT_MESSAGE: &str = "Port 11434 is taken. An Ollama server is already running on this port, but \"Work\" and \"Personal\" both use it, so LocalBar can't tell which one it belongs to. Stop that server where you started it, or give each instance its own port.";
 
@@ -618,6 +619,22 @@ fn an_external_instance_is_judged_by_its_health_check_alone() {
     assert_eq!(b.refreshed(config.id), InstancePhase::Running);
     b.answer(HealthStatus::Unreachable);
     assert_eq!(b.refreshed_error_kind(config.id), InstanceErrorKind::HealthCheckFailed);
+}
+
+#[test]
+fn a_local_process_on_the_same_port_number_has_nothing_to_do_with_an_external_instance_on_another_machine() {
+    let mut config = instance("Studio", ServerType::External, PORT);
+    config.host = ANOTHER_MACHINE.into();
+    let b = bench(std::slice::from_ref(&config));
+    b.server_started_by_hand(PORT);
+    assert_eq!(b.refreshed(config.id), InstancePhase::Stopped);
+    assert_eq!(b.manager.start(config.id), Err("no server detected at 192.0.2.1:8080".into()));
+    assert_eq!(b.refreshed_error_kind(config.id), InstanceErrorKind::HealthCheckFailed);
+    assert_eq!(b.manager.stop(config.id), Ok(StopOutcome::NotRunning));
+    assert!(b.signalled_nothing());
+
+    b.answer(HealthStatus::Healthy);
+    assert_eq!((b.refreshed(config.id), b.shown_pid(config.id)), (InstancePhase::Running, None));
 }
 
 #[test]

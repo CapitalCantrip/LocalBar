@@ -309,9 +309,6 @@ impl InstanceManager {
 
     fn owner_of(&self, subject: &Subject, listener: Option<&Listener>) -> Result<ListenerOwner, String> {
         let Some(listener) = listener else { return Ok(ListenerOwner::NoInstance) };
-        if subject.config.server_type == ServerType::External {
-            return Ok(ListenerOwner::NoInstance);
-        }
         let group = self.host.process_group(listener.pid)?;
         if self.live_note(subject)?.is_some_and(|(note, _)| note.pid == group) {
             return Ok(ListenerOwner::ThisInstance);
@@ -421,12 +418,15 @@ impl InstanceManager {
         let healthy = health == HealthStatus::Healthy;
         let is_open = || self.host.port_is_open(&config.host, port);
         let open_at_first = healthy || is_open();
-        let listener = self.listener(port);
+        let listener = self.listener(subject.config.server_type, port);
         let port_open = listener.is_some() || healthy || (open_at_first && is_open());
         PortProbe { health, port_open, listener }
     }
 
-    fn listener(&self, port: u16) -> Option<Listener> {
+    fn listener(&self, server_type: ServerType, port: u16) -> Option<Listener> {
+        if server_type == ServerType::External {
+            return None;
+        }
         let pid = self.host.listener_on(port)?;
         Some(Listener { pid, command_line: self.host.args(pid).unwrap_or_default() })
     }
@@ -489,7 +489,7 @@ impl InstanceManager {
             return Ok(StopTarget::NotedGroup(note.pid));
         }
         self.delete_note(subject.config.id, held)?;
-        let listener = self.listener(subject.config.port);
+        let listener = self.listener(subject.config.server_type, subject.config.port);
         if matches!(self.owner_of(subject, listener.as_ref())?, ListenerOwner::AnotherInstance(_)) {
             return Ok(StopTarget::AnotherInstancesServer);
         }

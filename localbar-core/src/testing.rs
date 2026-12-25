@@ -218,6 +218,7 @@ impl Clock for HandClock {
 }
 
 const FIRST_FAKE_PID: u32 = 1000;
+const THIS_MACHINE: &str = "127.0.0.1";
 
 struct FakeProcess {
     command_line: String,
@@ -401,9 +402,10 @@ impl ProcessHost for FakeProcessHost {
         self.probed().listeners.get(&port).copied()
     }
 
-    fn port_is_open(&self, _host: &str, port: u16) -> bool {
+    fn port_is_open(&self, host: &str, port: u16) -> bool {
         let processes = self.probed();
-        processes.listeners.contains_key(&port) || processes.ports_with_no_visible_owner.contains(&port)
+        let open_here = processes.listeners.contains_key(&port) || processes.ports_with_no_visible_owner.contains(&port);
+        host == THIS_MACHINE && open_here
     }
 
     fn stop(&self, pid: u32, _grace: Duration) -> Result<(), String> {
