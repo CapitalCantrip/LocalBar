@@ -103,6 +103,7 @@ impl Persistence for InMemoryPersistence {
 pub const STATE_FILE_NAME: &str = "state.json";
 const TEMP_FILE_PREFIX: &str = ".state.json.";
 const TEMP_FILE_SUFFIX: &str = ".tmp";
+const TEMP_FILE_RANDOM_CHARS: usize = 6;
 const TEMP_FILE_STALE_AFTER: Duration = Duration::from_secs(60 * 60);
 #[cfg(unix)]
 const NEW_FILE_MODE_BEFORE_UMASK: u32 = 0o666;
@@ -237,13 +238,18 @@ fn new_temp_file(folder: &Path) -> std::io::Result<tempfile::NamedTempFile> {
     tempfile::Builder::new()
         .prefix(TEMP_FILE_PREFIX)
         .suffix(TEMP_FILE_SUFFIX)
+        .rand_bytes(TEMP_FILE_RANDOM_CHARS)
         .permissions(Permissions::from_mode(NEW_FILE_MODE_BEFORE_UMASK))
         .tempfile_in(folder)
 }
 
 #[cfg(not(unix))]
 fn new_temp_file(folder: &Path) -> std::io::Result<tempfile::NamedTempFile> {
-    tempfile::Builder::new().prefix(TEMP_FILE_PREFIX).suffix(TEMP_FILE_SUFFIX).tempfile_in(folder)
+    tempfile::Builder::new()
+        .prefix(TEMP_FILE_PREFIX)
+        .suffix(TEMP_FILE_SUFFIX)
+        .rand_bytes(TEMP_FILE_RANDOM_CHARS)
+        .tempfile_in(folder)
 }
 
 fn permissions_if_writable(path: &Path) -> std::io::Result<Option<Permissions>> {
@@ -254,10 +260,14 @@ fn permissions_if_writable(path: &Path) -> std::io::Result<Option<Permissions>> 
     }
 }
 
+fn is_temp_file_name(name: &str) -> bool {
+    name.strip_prefix(TEMP_FILE_PREFIX)
+        .and_then(|rest| rest.strip_suffix(TEMP_FILE_SUFFIX))
+        .is_some_and(|random| random.len() == TEMP_FILE_RANDOM_CHARS && random.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
 fn is_stale_temp_file(entry: &std::fs::DirEntry, now: SystemTime) -> bool {
-    let name = entry.file_name();
-    let named_like_ours =
-        name.to_str().is_some_and(|name| name.starts_with(TEMP_FILE_PREFIX) && name.ends_with(TEMP_FILE_SUFFIX));
+    let named_like_ours = entry.file_name().to_str().is_some_and(is_temp_file_name);
     let age = || now.duration_since(entry.metadata().ok()?.modified().ok()?).ok();
     named_like_ours && age().is_some_and(|age| age > TEMP_FILE_STALE_AFTER)
 }
@@ -272,7 +282,7 @@ impl FilePersistence {
         let folder = target.parent().unwrap_or(Path::new("."));
         for entry in std::fs::read_dir(folder)?.flatten() {
             if is_stale_temp_file(&entry, now) {
-                std::fs::remove_file(entry.path())?;
+                std::fs::remove_file(entry.path()).ok();
             }
         }
         Ok(())
@@ -456,7 +466,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_, p) = saved_state(dir.path());
         let leftover = new_temp_file(dir.path()).unwrap().keep().unwrap().1;
-        let not_ours = [".state.json.swp", "notes.tmp"];
+        let not_ours = [".state.json.my-backup.tmp", ".state.json.swp", ".state.json.tmp", "notes.tmp"];
         for name in not_ours {
             std::fs::write(dir.path().join(name), "").unwrap();
         }
@@ -467,7 +477,34 @@ mod tests {
         p.remove_stale_temp_files(SystemTime::now() + TEMP_FILE_STALE_AFTER * 2).unwrap();
         let mut left = file_names(dir.path());
         left.sort();
-        assert_eq!(left, [not_ours[0], not_ours[1], STATE_FILE_NAME]);
+        assert_eq!(left, [&not_ours[..], &[STATE_FILE_NAME]].concat());
+    }
+
+    #[test]
+    fn one_undeletable_leftover_does_not_stop_the_others_being_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, p) = saved_state(dir.path());
+        let undeletable = ["aaaaaa", "zzzzzz"].map(|random| format!("{TEMP_FILE_PREFIX}{random}{TEMP_FILE_SUFFIX}"));
+        for name in &undeletable {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let leftovers = [(); 10].map(|()| new_temp_file(dir.path()).unwrap().keep().unwrap().1);
+
+        p.remove_stale_temp_files(SystemTime::now() + TEMP_FILE_STALE_AFTER * 2).unwrap();
+        assert!(leftovers.iter().all(|leftover| !leftover.exists()));
+    }
+
+    #[test]
+    fn leftovers_are_removed_from_the_folder_a_linked_state_file_lives_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (real, _) = saved_state(elsewhere.path());
+        let link = dir.path().join(STATE_FILE_NAME);
+        symlink(&real, &link).unwrap();
+        let leftover = new_temp_file(elsewhere.path()).unwrap().keep().unwrap().1;
+
+        FilePersistence::new(link).remove_stale_temp_files(SystemTime::now() + TEMP_FILE_STALE_AFTER * 2).unwrap();
+        assert!(!leftover.exists());
     }
 
     #[test]
