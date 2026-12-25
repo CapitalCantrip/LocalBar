@@ -10,16 +10,16 @@ use tauri::{AppHandle, Emitter, Listener, Manager, State, WindowEvent};
 use tauri::tray::{TrayIconBuilder, TrayIconEvent};
 use uuid::Uuid;
 
-mod exec_path;
 mod tool_install;
 mod update;
 
 use localbar_core::driver::{HealthStatus, ModelMetadata, ServerDriver};
 use localbar_core::drivers::{self, external::ExternalDriver, ollama::{self, OllamaDriver}};
 use localbar_core::effective_params::effective_params;
+use localbar_core::host::exec_path;
 use localbar_core::lifecycle::{self, displayed_pid, LifecycleEvent, StopKill, PollContext, PollOutcome, SwitchPlan};
 use localbar_core::net::port_is_open;
-use localbar_core::persistence::FilePersistence;
+use localbar_core::persistence::{self, FilePersistence};
 use localbar_core::quit::{decline_startup_restore, ids_to_forget_reconnect_on_launch, ids_to_stop_on_quit, startup_restore_for, quit_sequence_for, quit_shutdown_budget_secs, ExitSignal, QuitCandidate, QuitSequence};
 use localbar_core::registry::InstanceRegistry;
 use localbar_core::types::{
@@ -109,7 +109,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(data_dir: std::path::PathBuf) -> Self {
-        let persistence = FilePersistence::new(data_dir.join("state.json"));
+        let persistence = FilePersistence::new(data_dir.join(persistence::STATE_FILE_NAME));
         let registry = InstanceRegistry::new(Box::new(persistence));
         Self {
             registry: Mutex::new(registry),
@@ -1663,7 +1663,7 @@ fn load_persisted_state(state: &mut AppState) {
 }
 
 fn setup_handler(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-    let data_dir = app.path().app_data_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let data_dir = persistence::default_data_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
     exec_path::start_shell_path_read();
     let mut state = AppState::new(data_dir);
     load_persisted_state(&mut state);

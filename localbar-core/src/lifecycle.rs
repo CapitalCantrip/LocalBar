@@ -15,6 +15,13 @@ pub struct Listener {
 }
 
 #[derive(Debug, Clone)]
+pub struct StartProbe {
+    pub health: HealthStatus,
+    pub port_open: bool,
+    pub listener: Option<Listener>,
+}
+
+#[derive(Debug, Clone)]
 pub enum LifecycleEvent {
     PhaseChanged(Uuid, InstancePhase),
     Reconnected { id: Uuid, pid: Option<u32> },
@@ -56,19 +63,22 @@ pub fn start(
     driver: &dyn ServerDriver,
     listener: Option<Listener>,
 ) -> (Option<LaunchPlan>, Vec<LifecycleEvent>) {
-    let Some(config) = reg.get_config(id).cloned() else {
-        return (None, vec![]);
-    };
-    if !start_should_proceed(reg, id, &config) {
-        return (None, vec![]);
-    }
-
-    reg.record_start_time(id);
-    let mut events = phase_events(reg, id, InstancePhase::Starting);
-
-    let (plan, rest) = start_from_stopped_config(reg, id, driver, &config, listener);
+    let Some(config) = reg.get_config(id).cloned() else { return (None, vec![]) };
+    let Some(mut events) = begin_start(reg, id) else { return (None, vec![]) };
+    let health = driver.health_check(&config);
+    let port_open = health == HealthStatus::Healthy || port_is_open(&config.host, config.port);
+    let (plan, rest) = finish_start(reg, id, driver, &StartProbe { health, port_open, listener });
     events.extend(rest);
     (plan, events)
+}
+
+pub fn begin_start(reg: &mut InstanceRegistry, id: Uuid) -> Option<Vec<LifecycleEvent>> {
+    let config = reg.get_config(id).cloned()?;
+    if !start_should_proceed(reg, id, &config) {
+        return None;
+    }
+    reg.record_start_time(id);
+    Some(phase_events(reg, id, InstancePhase::Starting))
 }
 
 fn start_should_proceed(reg: &InstanceRegistry, id: Uuid, config: &crate::types::ServerInstanceConfig) -> bool {
@@ -79,17 +89,21 @@ fn start_should_proceed(reg: &InstanceRegistry, id: Uuid, config: &crate::types:
     }
 }
 
-fn start_from_stopped_config(
+pub fn finish_start(
     reg: &mut InstanceRegistry,
     id: Uuid,
     driver: &dyn ServerDriver,
-    config: &crate::types::ServerInstanceConfig,
-    listener: Option<Listener>,
+    probe: &StartProbe,
 ) -> (Option<LaunchPlan>, Vec<LifecycleEvent>) {
-    let health = driver.health_check(config);
+    let Some(config) = reg.get_config(id).cloned() else { return (None, vec![]) };
+    if reg.get_phase(id) != Some(&InstancePhase::Starting) {
+        return (None, vec![]);
+    }
+    let config = &config;
+    let listener = probe.listener.as_ref();
 
-    if health == HealthStatus::Healthy {
-        let pid = recognised_pid(driver, listener.as_ref());
+    if probe.health == HealthStatus::Healthy {
+        let pid = recognised_pid(driver, listener);
         let mut events = adopt_as_running(reg, id, pid);
         if driver.manages_lifecycle() {
             events.push(LifecycleEvent::Reconnected { id, pid });
@@ -97,8 +111,8 @@ fn start_from_stopped_config(
         return (None, events);
     }
 
-    if port_is_open(&config.host, config.port) {
-        return handle_port_conflict(reg, id, driver, config, listener.as_ref());
+    if probe.port_open {
+        return handle_port_conflict(reg, id, driver, config, listener);
     }
 
     if !driver.manages_lifecycle() {
@@ -109,6 +123,15 @@ fn start_from_stopped_config(
         ));
     }
 
+    plan_launch(reg, id, driver, config)
+}
+
+fn plan_launch(
+    reg: &mut InstanceRegistry,
+    id: Uuid,
+    driver: &dyn ServerDriver,
+    config: &crate::types::ServerInstanceConfig,
+) -> (Option<LaunchPlan>, Vec<LifecycleEvent>) {
     let launch = effective_params(reg, id, driver).and_then(|params| driver.launch(config, None, &params));
     match launch {
         Ok(plan) => (Some(plan), vec![]),
@@ -137,7 +160,7 @@ fn handle_port_conflict(
     ))
 }
 
-fn recognised_pid(driver: &dyn ServerDriver, listener: Option<&Listener>) -> Option<u32> {
+pub fn recognised_pid(driver: &dyn ServerDriver, listener: Option<&Listener>) -> Option<u32> {
     listener
         .filter(|l| driver.recognises_process(&l.command_line))
         .map(|l| l.pid)
@@ -317,6 +340,71 @@ pub fn poll_adopted(reg: &mut InstanceRegistry, id: Uuid, health: bool) -> Vec<L
     }
 }
 
+pub fn observe_port(
+    reg: &mut InstanceRegistry,
+    id: Uuid,
+    healthy: bool,
+    recognised: Option<u32>,
+) -> Vec<LifecycleEvent> {
+    let Some(phase) = reg.get_phase(id).cloned() else { return vec![] };
+    if !port_decides_phase(&phase) {
+        return vec![];
+    }
+    match recognised {
+        Some(pid) => reg.set_adopted_pid(id, pid),
+        None => reg.clear_adopted_pid(id),
+    }
+    let serving = healthy || recognised.is_some();
+    match (serving, phase == InstancePhase::Running) {
+        (true, false) => phase_events(reg, id, InstancePhase::Running),
+        (false, true) => poll_adopted(reg, id, false),
+        _ => vec![],
+    }
+}
+
+pub fn observe_shared_port(
+    reg: &mut InstanceRegistry,
+    id: Uuid,
+    occupied: bool,
+    port: u16,
+    message: &str,
+) -> Vec<LifecycleEvent> {
+    let target = if occupied {
+        InstancePhase::Error(InstanceError {
+            kind: InstanceErrorKind::PortConflict { port },
+            message: message.to_string(),
+        })
+    } else {
+        InstancePhase::Stopped
+    };
+    match reg.get_phase(id) {
+        Some(phase) if *phase != target => phase_events(reg, id, target),
+        _ => vec![],
+    }
+}
+
+fn port_decides_phase(phase: &InstancePhase) -> bool {
+    match phase {
+        InstancePhase::Stopped | InstancePhase::Running => true,
+        InstancePhase::Error(e) => e.kind != InstanceErrorKind::StopFailed,
+        InstancePhase::Starting | InstancePhase::Stopping | InstancePhase::SwitchingModel => false,
+    }
+}
+
+pub fn finish_stop(reg: &mut InstanceRegistry, id: Uuid, result: &Result<(), String>) -> Vec<LifecycleEvent> {
+    match result {
+        Ok(()) => {
+            reg.clear_adopted_pid(id);
+            phase_events(reg, id, InstancePhase::Stopped)
+        }
+        Err(message) => error_events(reg, id, InstanceErrorKind::StopFailed, message),
+    }
+}
+
+pub fn fail_start(reg: &mut InstanceRegistry, id: Uuid, kind: InstanceErrorKind, message: &str) -> Vec<LifecycleEvent> {
+    error_events(reg, id, kind, message)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopKill {
     SpawnedChild,
@@ -409,9 +497,10 @@ mod tests {
 
     use super::{
         adopt, adopt_health_warning, effective_params, adopted_poll_continues, displayed_pid, finish_warm_load, poll_adopted,
-        poll_once, reconnect_notice, start, stop, stop_outcome, switch_model, InstancePid, LifecycleEvent, Listener, PollContext,
-        PollOutcome, StopKill, SwitchPlan,
+        poll_once, reconnect_notice, finish_start, start, stop, stop_outcome, switch_model, InstancePid, LifecycleEvent, Listener, PollContext,
+        PollOutcome, StartProbe, StopKill, SwitchPlan,
     };
+    use crate::driver::HealthStatus;
 
     fn make_registry() -> InstanceRegistry {
         InstanceRegistry::new(Box::new(InMemoryPersistence::default()))
@@ -445,6 +534,19 @@ mod tests {
         let mut cfg = ServerInstanceConfig::new("a", ServerType::Ollama, port, "/usr/bin/ollama");
         cfg.host = "127.0.0.1".into();
         (reg.add_instance(cfg), socket)
+    }
+
+    #[test]
+    fn a_start_that_was_stopped_while_probing_does_not_go_ahead() {
+        let mut reg = make_registry();
+        let config = ServerInstanceConfig::new("Work", ServerType::Ollama, free_port(), "/usr/bin/ollama");
+        let id = config.id;
+        reg.add_instance(config);
+        let driver = MockDriver::new_unhealthy(ServerType::Ollama);
+        let probe = StartProbe { health: HealthStatus::Unreachable, port_open: false, listener: None };
+        let (plan, events) = finish_start(&mut reg, id, &driver, &probe);
+        assert!(plan.is_none() && events.is_empty());
+        assert_eq!(reg.get_phase(id), Some(&InstancePhase::Stopped));
     }
 
     #[test]

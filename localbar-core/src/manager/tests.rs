@@ -1,0 +1,354 @@
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use uuid::Uuid;
+
+use super::*;
+use crate::executable::ExecutableNotFound;
+use crate::persistence::{FilePersistence, InMemoryPersistence, Persistence, ReadOnlyPersistence, STATE_FILE_NAME};
+use crate::testing::{FakeProcessHost, HandClock, MockDriver};
+
+const PORT: u16 = 8080;
+const PAST_THE_STARTUP_TIMEOUT: Duration = Duration::from_secs(31);
+
+struct Bench {
+    manager: Arc<InstanceManager>,
+    host: Arc<FakeProcessHost>,
+    clock: Arc<HandClock>,
+    health: Arc<Mutex<HealthStatus>>,
+    recognises: Arc<Mutex<bool>>,
+    events: Arc<Mutex<Vec<InstancePhase>>>,
+}
+
+fn instance(name: &str, server_type: ServerType, port: u16) -> ServerInstanceConfig {
+    let mut config = ServerInstanceConfig::new(name, server_type, port, "mlx_lm.server");
+    config.selected_model_key = Some("model-a".into());
+    config
+}
+
+fn mock_drivers(health: Arc<Mutex<HealthStatus>>, recognises: Arc<Mutex<bool>>) -> DriverFactory {
+    Arc::new(move |_, config| {
+        Box::new(MockDriver {
+            health_status: health.lock().unwrap().clone(),
+            recognises_process: *recognises.lock().unwrap(),
+            manages_lifecycle: config.server_type != ServerType::External,
+            ..MockDriver::new(config.server_type)
+        })
+    })
+}
+
+fn phase_recorder(phases: Arc<Mutex<Vec<InstancePhase>>>) -> EventSink {
+    Arc::new(move |event| {
+        if let LifecycleEvent::PhaseChanged(_, phase) = event {
+            phases.lock().unwrap().push(phase.clone());
+        }
+    })
+}
+
+fn bench_with(persistence: Box<dyn Persistence>, configs: &[ServerInstanceConfig]) -> Bench {
+    let mut registry = InstanceRegistry::new(persistence);
+    for config in configs {
+        registry.add_instance(config.clone());
+    }
+    let host = Arc::new(FakeProcessHost::default());
+    let clock = Arc::new(HandClock::default());
+    let health = Arc::new(Mutex::new(HealthStatus::Unreachable));
+    let recognises = Arc::new(Mutex::new(true));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let manager = Arc::new(InstanceManager::new(ManagerParts {
+        registry,
+        host: host.clone(),
+        drivers: mock_drivers(health.clone(), recognises.clone()),
+        clock: clock.clone(),
+        events: phase_recorder(events.clone()),
+        data_dir: PathBuf::from("/data"),
+    }));
+    Bench { manager, host, clock, health, recognises, events }
+}
+
+fn bench(configs: &[ServerInstanceConfig]) -> Bench {
+    bench_with(Box::new(InMemoryPersistence::default()), configs)
+}
+
+fn one_server() -> (Bench, Uuid) {
+    let config = instance("Work", ServerType::MlxLm, PORT);
+    (bench(std::slice::from_ref(&config)), config.id)
+}
+
+impl Bench {
+    fn phase(&self, id: Uuid) -> InstancePhase {
+        self.manager.snapshot().into_iter().find(|s| s.id == id).unwrap().phase
+    }
+
+    fn error_kind(&self, id: Uuid) -> InstanceErrorKind {
+        match self.phase(id) {
+            InstancePhase::Error(e) => e.kind,
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    fn become_healthy(&self, pid: u32) {
+        self.host.listen(pid, PORT);
+        *self.health.lock().unwrap() = HealthStatus::Healthy;
+    }
+
+    fn launch(&self, id: Uuid) -> u32 {
+        match self.manager.start(id) {
+            Ok(StartOutcome::Launched { pid, .. }) => pid,
+            other => panic!("expected a launch, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_server_goes_from_starting_to_running_to_stopped() {
+    let (b, id) = one_server();
+    let pid = b.launch(id);
+    b.manager.refresh();
+    assert_eq!(b.phase(id), InstancePhase::Starting);
+
+    b.become_healthy(pid);
+    b.manager.refresh();
+    let snapshot = b.manager.snapshot().remove(0);
+    assert_eq!((snapshot.phase, snapshot.pid), (InstancePhase::Running, Some(pid)));
+
+    assert_eq!(b.manager.stop(id), Ok(StopOutcome::Stopped));
+    assert_eq!(b.host.stopped(), vec![pid]);
+    assert_eq!(
+        *b.events.lock().unwrap(),
+        vec![InstancePhase::Starting, InstancePhase::Running, InstancePhase::Stopping, InstancePhase::Stopped]
+    );
+}
+
+#[test]
+fn the_server_is_spawned_with_the_drivers_plan_and_the_instances_log_file() {
+    let (b, id) = one_server();
+    b.launch(id);
+    let spec = b.host.spawned().remove(0);
+    assert_eq!(spec.program, "mlx_lm.server");
+    assert_eq!(spec.arguments, vec!["--port", "8080"]);
+    assert_eq!(spec.log_file, PathBuf::from(format!("/data/logs/{id}.log")));
+}
+
+#[test]
+fn a_second_manager_finds_and_stops_a_server_it_did_not_start() {
+    let (b, id) = one_server();
+    let pid = b.host.add_process("mlx_lm.server");
+    b.host.listen(pid, PORT);
+    b.manager.refresh();
+    assert_eq!(b.phase(id), InstancePhase::Running);
+    assert_eq!(b.manager.stop(id), Ok(StopOutcome::Stopped));
+    assert_eq!(b.host.stopped(), vec![pid]);
+    assert_eq!(b.phase(id), InstancePhase::Stopped);
+}
+
+#[test]
+fn starting_a_server_that_is_starting_or_running_launches_nothing_more() {
+    let (b, id) = one_server();
+    let pid = b.launch(id);
+    assert_eq!(b.manager.start(id), Ok(StartOutcome::AlreadyStarting));
+    b.become_healthy(pid);
+    b.manager.refresh();
+    assert_eq!(b.manager.start(id), Ok(StartOutcome::AlreadyRunning { pid: Some(pid) }));
+    assert_eq!(b.host.spawned().len(), 1);
+}
+
+#[test]
+fn starting_a_server_that_already_answers_reports_it_as_running() {
+    let (b, id) = one_server();
+    let pid = b.host.add_process("mlx_lm.server");
+    b.become_healthy(pid);
+    assert_eq!(b.manager.start(id), Ok(StartOutcome::AlreadyRunning { pid: Some(pid) }));
+    assert!(b.host.spawned().is_empty());
+}
+
+#[test]
+fn starting_on_a_port_held_by_an_unrelated_process_fails() {
+    let (b, id) = one_server();
+    let pid = b.host.add_process("python3 -m http.server");
+    b.host.listen(pid, PORT);
+    *b.recognises.lock().unwrap() = false;
+    assert_eq!(b.manager.start(id), Err("port 8080 is in use by another process".into()));
+    assert_eq!(b.error_kind(id), InstanceErrorKind::PortConflict { port: PORT });
+    assert!(b.host.spawned().is_empty());
+}
+
+#[test]
+fn stopping_an_instance_that_is_not_running_succeeds_and_signals_nothing() {
+    let (b, id) = one_server();
+    assert_eq!(b.manager.stop(id), Ok(StopOutcome::NotRunning));
+    assert!(b.host.stopped().is_empty());
+    assert_eq!(b.phase(id), InstancePhase::Stopped);
+}
+
+#[test]
+fn a_server_whose_process_is_not_recognised_shows_as_running_and_is_not_signalled() {
+    let (b, id) = one_server();
+    let pid = b.host.add_process("something else");
+    b.become_healthy(pid);
+    *b.recognises.lock().unwrap() = false;
+    b.manager.refresh();
+    assert_eq!(b.phase(id), InstancePhase::Running);
+    let message = b.manager.stop(id).unwrap_err();
+    assert!(message.contains("it wasn't stopped"), "{message}");
+    assert!(b.host.stopped().is_empty());
+    assert_eq!(b.error_kind(id), InstanceErrorKind::StopFailed);
+}
+
+#[test]
+fn a_server_that_survives_stop_is_reported_and_stays_an_error_on_refresh() {
+    let (b, id) = one_server();
+    let pid = b.launch(id);
+    b.become_healthy(pid);
+    b.host.make_unstoppable();
+    assert!(b.manager.stop(id).is_err());
+    b.manager.refresh();
+    assert_eq!(b.error_kind(id), InstanceErrorKind::StopFailed);
+}
+
+#[test]
+fn a_missing_executable_fails_the_start_with_the_folders_searched() {
+    let (b, id) = one_server();
+    let missing = ExecutableNotFound { command: "mlx_lm.server".into(), searched: vec!["/bin".into()] };
+    b.host.fail_next_spawn(SpawnError::NotFound(missing.clone()));
+    assert_eq!(b.manager.start(id), Err(missing.message()));
+    assert_eq!(b.error_kind(id), InstanceErrorKind::ExecutableNotFound);
+}
+
+#[test]
+fn a_launched_server_that_exits_while_loading_shows_as_failed() {
+    let (b, id) = one_server();
+    let pid = b.launch(id);
+    b.host.exit(pid);
+    b.manager.refresh();
+    assert_eq!(b.error_kind(id), InstanceErrorKind::LaunchFailed);
+}
+
+#[test]
+fn a_launched_server_that_never_answers_times_out_by_the_managers_clock() {
+    let (b, id) = one_server();
+    b.launch(id);
+    b.clock.advance(PAST_THE_STARTUP_TIMEOUT);
+    b.manager.refresh();
+    assert_eq!(b.error_kind(id), InstanceErrorKind::HealthCheckFailed);
+}
+
+#[test]
+fn a_running_server_that_disappears_shows_as_unreachable() {
+    let (b, id) = one_server();
+    let pid = b.host.add_process("mlx_lm.server");
+    b.host.listen(pid, PORT);
+    b.manager.refresh();
+    b.host.exit(pid);
+    b.manager.refresh();
+    assert_eq!(b.error_kind(id), InstanceErrorKind::HealthCheckFailed);
+}
+
+#[test]
+fn an_external_server_is_shown_by_health_alone_and_never_signalled() {
+    let config = instance("LM Studio", ServerType::External, PORT);
+    let b = bench(std::slice::from_ref(&config));
+    *b.recognises.lock().unwrap() = false;
+    let pid = b.host.add_process("lm-studio");
+    b.become_healthy(pid);
+    b.manager.refresh();
+    assert_eq!(b.phase(config.id), InstancePhase::Running);
+    assert!(b.manager.stop(config.id).is_err());
+    assert!(b.host.stopped().is_empty());
+}
+
+#[test]
+fn two_instances_sharing_a_port_are_refused_by_name_and_neither_shows_as_running() {
+    let (work, personal) = (instance("Work", ServerType::MlxLm, PORT), instance("Personal", ServerType::MlxLm, PORT));
+    let b = bench(&[work.clone(), personal.clone()]);
+    for id in [work.id, personal.id] {
+        let message = b.manager.start(id).unwrap_err();
+        assert!(message.contains("\"Work\" and \"Personal\""), "{message}");
+        assert!(b.manager.stop(id).is_err());
+    }
+    let pid = b.host.add_process("mlx_lm.server");
+    b.host.listen(pid, PORT);
+    b.manager.refresh();
+    assert_eq!(b.error_kind(work.id), InstanceErrorKind::PortConflict { port: PORT });
+    b.host.exit(pid);
+    b.manager.refresh();
+    assert_eq!(b.phase(personal.id), InstancePhase::Stopped);
+    assert!(b.host.spawned().is_empty() && b.host.stopped().is_empty());
+}
+
+#[test]
+fn a_read_only_manager_leaves_the_state_file_byte_identical() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(STATE_FILE_NAME);
+    let config = instance("Work", ServerType::MlxLm, PORT);
+    FilePersistence::new(path.clone()).save_instances(std::slice::from_ref(&config)).unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    let b = bench_with(Box::new(ReadOnlyPersistence::new(path.clone())), std::slice::from_ref(&config));
+    let pid = b.launch(config.id);
+    b.become_healthy(pid);
+    b.manager.refresh();
+    assert_eq!(b.phase(config.id), InstancePhase::Running);
+    b.manager.stop(config.id).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn the_next_refresh_is_soon_while_starting_and_slower_with_no_window_visible() {
+    let (b, id) = one_server();
+    assert_eq!(b.manager.next_refresh_wait(true), Duration::from_secs(5));
+    assert_eq!(b.manager.next_refresh_wait(false), Duration::from_secs(60));
+    b.launch(id);
+    assert_eq!(b.manager.next_refresh_wait(false), Duration::from_millis(500));
+}
+
+#[test]
+fn port_edits_and_removal_are_refused_until_they_are_built() {
+    let (b, id) = one_server();
+    assert!(b.manager.change_endpoint(id, "127.0.0.1", 9000).is_err());
+    assert!(b.manager.remove(id).is_err());
+}
+
+#[test]
+fn a_stop_that_leaves_the_port_in_use_is_not_reported_as_success() {
+    let (b, id) = one_server();
+    b.launch(id);
+    let other = b.host.add_process("something else");
+    b.host.listen(other, PORT);
+    assert!(b.manager.stop(id).unwrap_err().contains("still in use"));
+    assert_eq!(b.error_kind(id), InstanceErrorKind::StopFailed);
+}
+
+#[test]
+fn a_launched_process_that_already_exited_is_not_signalled() {
+    let (b, id) = one_server();
+    let pid = b.launch(id);
+    b.host.exit(pid);
+    assert_eq!(b.manager.stop(id), Ok(StopOutcome::NotRunning));
+    assert_eq!(b.host.stopped(), Vec::<u32>::new());
+}
+
+#[test]
+fn a_server_stopped_while_it_is_being_spawned_is_ended_and_the_start_fails() {
+    let (b, id) = one_server();
+    let manager = b.manager.clone();
+    b.host.during_next_spawn(move || {
+        manager.stop(id).unwrap();
+    });
+    assert!(b.manager.start(id).unwrap_err().contains("stopped while it was starting"));
+    assert_eq!(b.host.stopped().len(), 1);
+    assert_eq!(b.phase(id), InstancePhase::Stopped);
+}
+
+#[test]
+fn a_second_stop_while_one_is_under_way_is_refused() {
+    let (b, id) = one_server();
+    let pid = b.launch(id);
+    let manager = b.manager.clone();
+    let second = Arc::new(Mutex::new(None));
+    let seen = second.clone();
+    b.host.during_next_stop(move || *seen.lock().unwrap() = Some(manager.stop(id)));
+    assert_eq!(b.manager.stop(id), Ok(StopOutcome::Stopped));
+    assert!(matches!(&*second.lock().unwrap(), Some(Err(message)) if message.contains("already being stopped")));
+    assert_eq!(b.host.stopped(), vec![pid]);
+}

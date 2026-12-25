@@ -97,6 +97,86 @@ impl Persistence for InMemoryPersistence {
     }
 }
 
+pub const STATE_FILE_NAME: &str = "state.json";
+const APP_IDENTIFIER: &str = "com.localbar.app";
+const READ_ONLY_REFUSAL: &str = "saved settings are read-only here; change them in the LocalBar app";
+
+pub fn default_data_dir() -> Option<PathBuf> {
+    dirs::data_dir().map(|dir| dir.join(APP_IDENTIFIER))
+}
+
+pub struct ReadOnlyPersistence {
+    file: FilePersistence,
+}
+
+impl ReadOnlyPersistence {
+    pub fn new(path: PathBuf) -> Self {
+        Self { file: FilePersistence::new(path) }
+    }
+}
+
+fn refuse_write() -> Result<(), String> {
+    Err(READ_ONLY_REFUSAL.to_string())
+}
+
+impl Persistence for ReadOnlyPersistence {
+    fn save_instances(&mut self, _configs: &[ServerInstanceConfig]) -> Result<(), String> {
+        refuse_write()
+    }
+
+    fn load_instances(&self) -> Result<Vec<ServerInstanceConfig>, String> {
+        self.file.load_instances()
+    }
+
+    fn save_profiles(&mut self, _profiles: &[NamedProfile]) -> Result<(), String> {
+        refuse_write()
+    }
+
+    fn load_profiles(&self) -> Result<Vec<NamedProfile>, String> {
+        self.file.load_profiles()
+    }
+
+    fn load_model_memory(&self) -> Result<HashMap<ModelMemoryKey, ModelMemory>, String> {
+        self.file.load_model_memory()
+    }
+
+    fn upsert_model_memory(&mut self, _entry: ModelMemory) -> Result<(), String> {
+        refuse_write()
+    }
+
+    fn save_discovery_config(&mut self, _config: &DiscoveryConfig) -> Result<(), String> {
+        refuse_write()
+    }
+
+    fn load_discovery_config(&self) -> Result<DiscoveryConfig, String> {
+        self.file.load_discovery_config()
+    }
+
+    fn save_app_settings(&mut self, _settings: &AppSettings) -> Result<(), String> {
+        refuse_write()
+    }
+
+    fn load_app_settings(&self) -> Result<AppSettings, String> {
+        self.file.load_app_settings()
+    }
+
+    fn save_last_update_check(&mut self, _secs: i64) -> Result<(), String> {
+        refuse_write()
+    }
+
+    fn load_last_update_check(&self) -> Result<Option<i64>, String> {
+        self.file.load_last_update_check()
+    }
+
+    fn save_last_update_outcome(&mut self, _outcome: &UpdateCheckOutcome) -> Result<(), String> {
+        refuse_write()
+    }
+
+    fn load_last_update_outcome(&self) -> Result<Option<UpdateCheckOutcome>, String> {
+        self.file.load_last_update_outcome()
+    }
+}
+
 pub struct FilePersistence {
     path: PathBuf,
 }
@@ -227,6 +307,34 @@ mod tests {
 
     fn named_profile() -> NamedProfile {
         NamedProfile { id: Uuid::new_v4(), name: "p".into(), params: ParamValues::default(), server_type: None }
+    }
+
+    #[test]
+    fn read_only_persistence_loads_the_file_and_refuses_every_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STATE_FILE_NAME);
+        let config = ollama_config();
+        FilePersistence::new(path.clone()).save_instances(std::slice::from_ref(&config)).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let mut p = ReadOnlyPersistence::new(path.clone());
+        assert_eq!(p.load_instances().unwrap(), vec![config]);
+        assert_eq!(p.save_instances(&[]), refuse_write());
+        assert_eq!(p.save_profiles(&[named_profile()]), refuse_write());
+        assert_eq!(p.upsert_model_memory(ModelMemory::new(ServerType::Ollama, "m")), refuse_write());
+        assert_eq!(p.save_discovery_config(&DiscoveryConfig::default()), refuse_write());
+        assert_eq!(p.save_app_settings(&AppSettings::default()), refuse_write());
+        assert_eq!(p.save_last_update_check(1), refuse_write());
+        assert_eq!(p.save_last_update_outcome(&UpdateCheckOutcome::UpToDate), refuse_write());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn the_default_data_folder_is_the_one_the_app_has_always_used() {
+        let tauri_conf = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../localbar-tauri/tauri.conf.json")).unwrap();
+        let conf: serde_json::Value = serde_json::from_str(&tauri_conf).unwrap();
+        let expected = dirs::data_dir().unwrap().join(conf["identifier"].as_str().unwrap());
+        assert_eq!(default_data_dir(), Some(expected));
     }
 
     #[test]

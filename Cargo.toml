@@ -1,5 +1,5 @@
 [workspace]
-members = ["localbar-core", "localbar-tauri"]
+members = ["localbar-core", "localbar-cli", "localbar-tauri"]
 resolver = "2"
 
 [workspace.lints.clippy]

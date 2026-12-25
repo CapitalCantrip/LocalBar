@@ -1,0 +1,19 @@
+[package]
+name = "localbar-cli"
+version = "0.1.0"
+edition = "2021"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "localbar"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+localbar-core = { path = "../localbar-core" }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
