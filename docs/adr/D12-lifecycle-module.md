@@ -137,7 +137,9 @@ decide which processes are its own:
 
 - Ollama: executable basename is exactly `ollama` and a `serve` token follows.
 - mlx-lm: `-m mlx_lm.server`, `-m mlx_lm server`, `--from mlx-lm mlx_lm.server` (uvx), or an
-  `mlx_lm.server` / `mlx_lm server` console script (optionally run by a `python*` interpreter).
+  `mlx_lm.server` / `mlx_lm server` console script (optionally run by a `python*` interpreter, or by
+  a path ending in `/Python.app/Contents/MacOS/Python`, which is how `ps` shows a macOS framework
+  Python such as Homebrew's, #146).
   Matching is on whitespace tokens, never substrings, so `grep mlx_lm.server` is rejected.
 - External: never.
 
