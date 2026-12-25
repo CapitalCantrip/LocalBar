@@ -109,6 +109,7 @@ This settles the three questions *Consequences* left open for S1a, and how the p
 
 - `localbar-cli` offers `start`, `stop` and `status`, and never writes `state.json`. Its manager gets a `Persistence` that refuses writes, because some start paths save today (startup metrics, a corrected model). With one writer, neither face can undo the other's change. Editing instances from the command line needs its own decision first.
 - Every save writes a temporary file in the same folder and renames it over `state.json`, so a crash mid-save leaves the old file or the new one, never half of one. The app deletes temporary files older than an hour when it starts; the command line leaves them.
+- A command reads `state.json` once, then may wait for the login shell or a port lock. So start looks at the saved instances again once it holds the lock. If its instance is gone, or the host, port or type of any instance on that port differs from what it read, it launches nothing and says so. Stop does the same before it signals a server found only by its port; a server with a live launch note is still stopped, since the note proves whose it is. Moving and removing an instance are the app's alone, the one writer, so they don't look again.
 - **Known gap.** The command line cannot clear `was_running_when_quit`. A server the app has marked for restore, and that is then stopped from the command line, may start again when the app next opens. T5 settles that.
 
 ### Launch notes: one start, one server

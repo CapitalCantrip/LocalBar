@@ -21,6 +21,8 @@ const COMMAND_WAIT: Duration = Duration::from_secs(60);
 const STILL_LOADING_MS: &str = "120000";
 const SIMULTANEOUS_STARTS: usize = 4;
 const ROUNDS: usize = 8;
+const SHELL_STARTED: &str = "shell-started";
+const SHELL_RELEASED: &str = "shell-released";
 const RECOGNISED: &str = "mlx_lm.server";
 const UNRECOGNISED: &str = "somebody-elses-server";
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -144,15 +146,27 @@ impl Bench {
         self.save(std::slice::from_ref(&self.config));
     }
 
+    fn use_shell_that_waits_to_be_released(&mut self) {
+        let folder = self.folder.path().display();
+        let script = format!(
+            "#!/bin/sh\ntouch '{folder}/{SHELL_STARTED}'\nwhile [ ! -e '{folder}/{SHELL_RELEASED}' ]; do sleep 0.05; done\n"
+        );
+        self.use_shell("waiting-shell", &script);
+    }
+
+    fn use_shell(&mut self, file_name: &str, script: &str) {
+        let shell = self.folder.path().join(file_name);
+        std::fs::write(&shell, script).unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        self.shell = shell;
+    }
+
     fn use_slow_shell_that_adds(&mut self, extra_folder: &Path) {
-        let shell = self.folder.path().join("slow-shell");
         let script = format!(
             "#!/bin/sh\nsleep 1\nPATH='{}':$PATH\nfor script; do :; done\neval \"$script\"\n",
             extra_folder.display()
         );
-        std::fs::write(&shell, script).unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
-        self.shell = shell;
+        self.use_shell("slow-shell", &script);
     }
 
     fn launch_record(&self) -> PathBuf {
@@ -451,6 +465,26 @@ fn start_waits_for_a_slow_login_shell_before_looking_for_the_executable() {
     bench.use_slow_shell_that_adds(&tools);
     bench.succeeds(&["start", "Fake"]);
     bench.status_until("Running");
+}
+
+#[test]
+fn a_start_launches_nothing_if_its_instance_was_removed_or_moved_while_it_waited() {
+    for removed in [true, false] {
+        let mut bench = Bench::new();
+        bench.use_shell_that_waits_to_be_released();
+        let start = bench.begin(&["start", "Fake"]);
+        assert!(eventually(|| bench.folder.path().join(SHELL_STARTED).exists()));
+        let mut moved = bench.config.clone();
+        moved.port = free_port();
+        bench.save(if removed { &[] } else { std::slice::from_ref(&moved) });
+        std::fs::write(bench.folder.path().join(SHELL_RELEASED), "").unwrap();
+        let output = start.wait_with_output().unwrap();
+        assert!(!output.status.success() && output.stdout.is_empty(), "{output:?}");
+        let expected = if removed { "has been removed from LocalBar" } else { "Try again" };
+        assert!(text(&output.stderr).contains(expected), "{output:?}");
+        assert_eq!(bench.launches(), 0);
+        assert!(OsProcessHost.listener_on(bench.config.port).is_none());
+    }
 }
 
 #[test]

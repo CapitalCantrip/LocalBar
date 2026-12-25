@@ -2,6 +2,7 @@ mod endpoint;
 mod launch_notes;
 mod refresh;
 mod removal;
+mod saved_changes;
 mod stop;
 
 use std::sync::{Arc, Mutex};
@@ -98,6 +99,7 @@ fn registry_of(persistence: Box<dyn Persistence>, configs: &[ServerInstanceConfi
     configs.iter().for_each(|config| {
         registry.add_instance(config.clone());
     });
+    drop(registry.save());
     registry
 }
 

@@ -182,6 +182,7 @@ impl InstanceManager {
 
     pub fn start(&self, id: Uuid) -> Result<StartOutcome, String> {
         let held = self.hold_ports(id)?;
+        self.change_saved_elsewhere(id)?.map_or(Ok(()), Err)?;
         let _turn = self.take_turn(id);
         let subject = self.subject(id)?;
         self.remember_note(id, subject.note.clone());
@@ -197,6 +198,9 @@ impl InstanceManager {
         let _turn = self.take_turn(id);
         let subject = self.subject(id)?;
         self.remember_note(id, subject.note.clone());
+        if !matches!(self.live_note(&subject), Ok(Some(_))) {
+            self.change_saved_elsewhere(id).unwrap_or_default().map_or(Ok(()), Err)?;
+        }
         self.stop_server(&subject, &held)
     }
 
@@ -433,6 +437,10 @@ impl InstanceManager {
             }
             _ => Ok(probe),
         }
+    }
+
+    fn change_saved_elsewhere(&self, id: Uuid) -> Result<Option<String>, String> {
+        self.lock().registry.change_saved_elsewhere(id)
     }
 
     fn shared_port_message(&self, id: Uuid) -> Option<String> {
