@@ -95,3 +95,27 @@ fn create(folder: &Path, path: &Path, text: &[u8]) -> std::io::Result<()> {
     temp.persist_noclobber(path)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_note_is_not_written_unless_its_own_port_is_locked() {
+        let folder = tempfile::tempdir().unwrap();
+        let notes = LaunchNotes::new(folder.path().join("notes"));
+        let note = LaunchNote {
+            instance_id: Uuid::new_v4(),
+            port: 8080,
+            pid: 1000,
+            process_start_time: 1,
+            boot_id: "boot-0".into(),
+            launched_at: SystemTime::now(),
+        };
+        let hold = |port| HeldPorts::wait_for(&folder.path().join("locks"), vec![port]).unwrap();
+        assert!(notes.write_new(&note, &hold(9000)).is_err());
+        assert_eq!(notes.read(note.instance_id), None);
+        notes.write_new(&note, &hold(8080)).unwrap();
+        assert_eq!(notes.read(note.instance_id), Some(note));
+    }
+}

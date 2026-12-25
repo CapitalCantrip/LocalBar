@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use localbar_core::driver::ServerDriver;
 use localbar_core::drivers::mlx_lm::MLXLMDriver;
 use localbar_core::host::{exec_path, OsProcessHost, ProcessHost};
-use localbar_core::manager::log_file;
+use localbar_core::manager::{log_file, port_lock_file};
 use localbar_core::persistence::{FilePersistence, Persistence, STATE_FILE_NAME};
 use localbar_core::types::{ServerInstanceConfig, ServerType};
 
@@ -153,8 +153,7 @@ impl Bench {
     }
 
     fn port_is_locked(&self) -> bool {
-        let lock = self.folder.path().join("port-locks").join(format!("{}.lock", self.config.port));
-        File::open(lock).is_ok_and(|file| file.try_lock().is_err())
+        File::open(port_lock_file(self.folder.path(), self.config.port)).is_ok_and(|file| file.try_lock().is_err())
     }
 
     fn succeeds(&self, args: &[&str]) -> String {
