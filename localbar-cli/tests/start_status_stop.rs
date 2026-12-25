@@ -26,6 +26,7 @@ const SHELL_STARTED: &str = "shell-started";
 const SHELL_RELEASED: &str = "shell-released";
 const RECOGNISED: &str = "mlx_lm.server";
 const UNRECOGNISED: &str = "somebody-elses-server";
+const INTERRUPTIONS: [(&str, i32); 3] = [("INT", libc::SIGINT), ("TERM", libc::SIGTERM), ("HUP", libc::SIGHUP)];
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 struct Bench {
@@ -71,14 +72,18 @@ fn processes_naming(folder: &Path) -> Vec<u32> {
         .collect()
 }
 
-fn heed_interrupts(command: &mut Command) {
+fn localbar_that_heeds_interruptions() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_localbar"));
     // SAFETY: the closure runs in the forked child before exec and calls only signal(2), which is async-signal-safe.
     unsafe {
         command.pre_exec(|| {
-            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            for (_, signal) in INTERRUPTIONS {
+                libc::signal(signal, libc::SIG_DFL);
+            }
             Ok(())
         });
     }
+    command
 }
 
 fn free_port() -> u16 {
@@ -214,7 +219,6 @@ impl Bench {
     }
 
     fn begin_through(&self, mut command: Command, args: &[&str]) -> Child {
-        heed_interrupts(&mut command);
         command
             .env("FAKE_SERVER_LOADING_MS", self.loading_ms)
             .env("FAKE_SERVER_LAUNCHES", self.launch_record())
@@ -585,14 +589,14 @@ fn start_waits_for_a_slow_login_shell_before_looking_for_the_executable() {
 
 #[test]
 fn an_interrupted_start_ends_at_once_and_takes_a_hanging_login_shell_and_its_helper_with_it() {
-    for (name, number) in [("INT", 2), ("TERM", 15), ("HUP", 1)] {
+    for (name, number) in INTERRUPTIONS {
         let mut bench = Bench::new();
         let pids = bench.folder.path().join("shell-pids");
         let helper = bench.write_script("shell-helper", "#!/bin/sh\nwhile :; do sleep 1; done\n");
         let (helper, listed) = (helper.display(), pids.display());
         let script = format!("#!/bin/sh\n'{helper}' &\necho $$ $! > '{listed}.new'\nmv '{listed}.new' '{listed}'\nwait\n");
         bench.use_shell("hanging-shell", &script);
-        let mut start = bench.begin(&["start", "Fake"]);
+        let mut start = bench.begin_through(localbar_that_heeds_interruptions(), &["start", "Fake"]);
         assert!(eventually(|| pids.exists()));
         let shell: Vec<u32> =
             std::fs::read_to_string(&pids).unwrap().split_whitespace().map(|pid| pid.parse().unwrap()).collect();
