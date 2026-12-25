@@ -156,7 +156,7 @@ localbar stop "Work"       # stop it, whether a command, the app or you started 
 - Give an instance's name or its id. If two share a name, the error lists their ids.
 - `start` returns once the server is launched. `localbar status` shows when it has loaded.
 - A command that fails says why and exits with a non-zero code. Starting a server that is already running, or stopping one that isn't, succeeds and says so.
-- `stop` never touches an External instance or a process it doesn't recognise.
+- `stop` never touches an External instance's server, or a process that LocalBar neither launched nor recognises.
 - `--data-dir FOLDER` uses another LocalBar data folder. Add and edit instances in the app; the command line only reads them.
 
 ---
