@@ -87,6 +87,10 @@ impl Bench {
         }
     }
 
+    fn signalled_nothing(&self) -> bool {
+        self.host.stopped().is_empty() && self.host.stopped_groups().is_empty()
+    }
+
     fn become_healthy(&self, pid: u32) {
         self.host.listen(pid, PORT);
         *self.health.lock().unwrap() = HealthStatus::Healthy;
@@ -113,7 +117,7 @@ fn a_server_goes_from_starting_to_running_to_stopped() {
     assert_eq!((snapshot.phase, snapshot.pid), (InstancePhase::Running, Some(pid)));
 
     assert_eq!(b.manager.stop(id), Ok(StopOutcome::Stopped));
-    assert_eq!(b.host.stopped(), vec![pid]);
+    assert_eq!(b.host.stopped_groups(), vec![pid]);
     assert_eq!(
         *b.events.lock().unwrap(),
         vec![InstancePhase::Starting, InstancePhase::Running, InstancePhase::Stopping, InstancePhase::Stopped]
@@ -177,7 +181,7 @@ fn starting_on_a_port_held_by_an_unrelated_process_fails() {
 fn stopping_an_instance_that_is_not_running_succeeds_and_signals_nothing() {
     let (b, id) = one_server();
     assert_eq!(b.manager.stop(id), Ok(StopOutcome::NotRunning));
-    assert!(b.host.stopped().is_empty());
+    assert!(b.signalled_nothing());
     assert_eq!(b.phase(id), InstancePhase::Stopped);
 }
 
@@ -191,7 +195,7 @@ fn a_server_whose_process_is_not_recognised_shows_as_running_and_is_not_signalle
     assert_eq!(b.phase(id), InstancePhase::Running);
     let message = b.manager.stop(id).unwrap_err();
     assert!(message.contains("it wasn't stopped"), "{message}");
-    assert!(b.host.stopped().is_empty());
+    assert!(b.signalled_nothing());
     assert_eq!(b.error_kind(id), InstanceErrorKind::StopFailed);
 }
 
@@ -254,7 +258,7 @@ fn an_external_server_is_shown_by_health_alone_and_never_signalled() {
     b.manager.refresh();
     assert_eq!(b.phase(config.id), InstancePhase::Running);
     assert!(b.manager.stop(config.id).is_err());
-    assert!(b.host.stopped().is_empty());
+    assert!(b.signalled_nothing());
 }
 
 #[test]
@@ -273,7 +277,7 @@ fn two_instances_sharing_a_port_are_refused_by_name_and_neither_shows_as_running
     b.host.exit(pid);
     b.manager.refresh();
     assert_eq!(b.phase(personal.id), InstancePhase::Stopped);
-    assert!(b.host.spawned().is_empty() && b.host.stopped().is_empty());
+    assert!(b.host.spawned().is_empty() && b.signalled_nothing());
 }
 
 #[test]
@@ -325,7 +329,7 @@ fn a_launched_process_that_already_exited_is_not_signalled() {
     let pid = b.launch(id);
     b.host.exit(pid);
     assert_eq!(b.manager.stop(id), Ok(StopOutcome::NotRunning));
-    assert_eq!(b.host.stopped(), Vec::<u32>::new());
+    assert!(b.signalled_nothing());
 }
 
 #[test]
@@ -336,7 +340,7 @@ fn a_server_stopped_while_it_is_being_spawned_is_ended_and_the_start_fails() {
         manager.stop(id).unwrap();
     });
     assert!(b.manager.start(id).unwrap_err().contains("stopped while it was starting"));
-    assert_eq!(b.host.stopped().len(), 1);
+    assert_eq!(b.host.stopped_groups().len(), 1);
     assert_eq!(b.phase(id), InstancePhase::Stopped);
 }
 
@@ -350,5 +354,28 @@ fn a_second_stop_while_one_is_under_way_is_refused() {
     b.host.during_next_stop(move || *seen.lock().unwrap() = Some(manager.stop(id)));
     assert_eq!(b.manager.stop(id), Ok(StopOutcome::Stopped));
     assert!(matches!(&*second.lock().unwrap(), Some(Err(message)) if message.contains("already being stopped")));
-    assert_eq!(b.host.stopped(), vec![pid]);
+    assert_eq!(b.host.stopped_groups(), vec![pid]);
+}
+
+#[test]
+fn stopping_a_server_this_manager_launched_also_ends_its_helper_processes() {
+    let (b, id) = one_server();
+    let pid = b.launch(id);
+    let helper = b.host.add_child(pid, "ollama runner");
+    b.become_healthy(pid);
+    assert_eq!(b.manager.stop(id), Ok(StopOutcome::Stopped));
+    assert!(!b.host.alive(helper));
+    assert_eq!((b.host.stopped_groups(), b.host.stopped()), (vec![pid], vec![]));
+}
+
+#[test]
+fn stopping_a_server_found_only_by_its_port_leaves_the_rest_of_its_group_alone() {
+    let (b, id) = one_server();
+    let terminal_job = b.host.add_process("make serve");
+    let server = b.host.add_child(terminal_job, "mlx_lm.server");
+    b.become_healthy(server);
+    b.manager.refresh();
+    assert_eq!(b.manager.stop(id), Ok(StopOutcome::Stopped));
+    assert!(b.host.alive(terminal_job));
+    assert_eq!((b.host.stopped_groups(), b.host.stopped()), (vec![], vec![server]));
 }
