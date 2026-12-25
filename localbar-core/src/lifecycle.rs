@@ -503,7 +503,7 @@ fn remember_params(reg: &mut InstanceRegistry, id: Uuid, driver: &dyn ServerDriv
 mod tests {
     use std::time::Duration;
 
-    use crate::persistence::{InMemoryPersistence, Persistence, ReadOnlyPersistence, STATE_FILE_NAME};
+    use crate::persistence::{FilePersistence, InMemoryPersistence, Persistence, ReadOnlyPersistence, STATE_FILE_NAME};
     use crate::registry::InstanceRegistry;
     use crate::testing::MockDriver;
     use crate::types::{
@@ -1311,6 +1311,22 @@ mod tests {
         let launched = last_launch_params(&driver);
         assert_eq!(launched.values.get(&CanonicalParam::Temperature), Some(&ParamValue::Double(0.8)));
         assert_eq!(launched.system_prompt, None);
+    }
+
+    #[test]
+    fn params_saved_blank_stay_blank_after_the_state_file_is_reopened() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || InstanceRegistry::new(Box::new(FilePersistence::new(dir.path().join(STATE_FILE_NAME))));
+        let mut reg = open();
+        let id = reg.add_instance(mlx_config("model-a"));
+        let driver = MockDriver::new_unhealthy(ServerType::MlxLm);
+        remember(&mut reg, ServerType::MlxLm, "model-a", params(&[(CanonicalParam::Temperature, ParamValue::Double(0.7))]));
+        crate::set_instance_params(&mut reg, id, ParamValues::default(), &driver).unwrap();
+
+        let mut reopened = open();
+        reopened.load().unwrap();
+        let shown = effective_params(&reopened, id, &driver).unwrap();
+        assert_eq!(shown.values.get(&CanonicalParam::Temperature), Some(&ParamValue::Double(0.8)));
     }
 
     #[test]

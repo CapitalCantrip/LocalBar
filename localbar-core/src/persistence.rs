@@ -580,8 +580,12 @@ mod tests {
     fn a_state_file_written_before_model_memory_could_be_saved_still_loads() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(STATE_FILE_NAME);
-        std::fs::write(&path, r#"{"instances":[],"profiles":[],"model_memory":{},"discovery":{},"settings":{}}"#).unwrap();
+        let mut instance = serde_json::to_value(ollama_config()).unwrap();
+        instance.as_object_mut().unwrap().remove("params_saved").expect("the field must exist to be left out");
+        let old = serde_json::json!({"instances":[instance],"profiles":[],"model_memory":{},"discovery":{},"settings":{}});
+        std::fs::write(&path, old.to_string()).unwrap();
         let mut p = FilePersistence::new(path);
+        assert!(!p.load_instances().unwrap()[0].params_saved);
         assert!(p.load_model_memory().unwrap().is_empty());
         p.upsert_model_memory(remembered("a", 1.0)).unwrap();
         assert_eq!(p.load_model_memory().unwrap().len(), 1);

@@ -86,6 +86,7 @@ pub fn set_instance_params(
         c.instance_params = params;
         c.params_saved = true;
     })?;
+    registry.save()?;
     ensure_managed_model(registry, id, driver)?;
     let config = registry.get_config(id).ok_or_else(|| format!("set_instance_params: no instance {id}"))?;
     let active = registry.get_phase(id).is_some_and(InstancePhase::is_active);

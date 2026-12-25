@@ -195,7 +195,7 @@ export function DetailPanel({ instance, phase, pid, onRefresh, installRequested,
           <span style={s.fieldLabel}>Executable</span>
           <span style={{ ...s.fieldValue, wordBreak: 'break-all', fontSize: 11 }}>{instance.executable_path}</span>
         </div>
-        <ParamEditor instance={instance} onRefresh={onRefresh} />
+        <ParamEditor key={instance.id} instance={instance} onRefresh={onRefresh} />
         <label style={s.checkbox}>
           <input
             type="checkbox"

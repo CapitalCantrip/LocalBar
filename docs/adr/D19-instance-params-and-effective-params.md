@@ -59,7 +59,7 @@ Until #148, `FilePersistence` could not save ModelMemory (a struct can't be a JS
 - A cleared field, or a cleared system prompt, came back from memory, because the instance's own last run was remembered.
 - Values from an Active profile were remembered, so they stayed after the profile was switched off.
 
-Two rules change:
+Three rules change:
 
 1. **ModelMemory applies only when the instance has no saved params.** Once params are saved, a cleared field falls back to the driver default. This keeps "what the editor shows is what runs". It also means an instance that already had saved params runs as it did before #148. Saving counts even when every field is blank: `params_saved` on the instance records it. Files from before #148 lack that flag, so there an instance counts as saved only if some value is set.
 2. **A run with an Active profile doesn't update the remembered params.** Its restart time is still recorded.
