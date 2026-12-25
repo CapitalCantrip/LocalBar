@@ -1,8 +1,10 @@
 #![cfg(unix)]
 
+use std::fs::File;
+use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use localbar_core::driver::ServerDriver;
@@ -15,7 +17,9 @@ use localbar_core::types::{ServerInstanceConfig, ServerType};
 const SHELL_WITHOUT_A_PATH: &str = "/usr/bin/false";
 const FAKE_SERVER_SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_mlx_server.rs");
 const RUNNING_WAIT: Duration = Duration::from_secs(20);
-const SLOW_LOADING_MS: &str = "3000";
+const STILL_LOADING_MS: &str = "120000";
+const SIMULTANEOUS_STARTS: usize = 4;
+const ROUNDS: usize = 8;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 struct Bench {
@@ -27,14 +31,25 @@ struct Bench {
 
 impl Drop for Bench {
     fn drop(&mut self) {
-        if let Some(pid) = OsProcessHost.listener_on(self.config.port) {
-            let _ = OsProcessHost.stop(pid, Duration::ZERO);
-        }
+        let (commands, servers): (Vec<u32>, Vec<u32>) =
+            processes_naming(self.folder.path()).into_iter().partition(|pid| OsProcessHost.process_group(*pid) != Ok(*pid));
+        commands.into_iter().for_each(|pid| drop(OsProcessHost.stop(pid, Duration::ZERO)));
+        servers.into_iter().for_each(|pid| drop(OsProcessHost.stop_group(pid, Duration::ZERO)));
     }
 }
 
+fn processes_naming(folder: &Path) -> Vec<u32> {
+    let listing = Command::new("ps").args(["-A", "-ww", "-o", "pid=,args="]).output().unwrap();
+    let named = folder.file_name().unwrap().to_str().unwrap();
+    String::from_utf8_lossy(&listing.stdout)
+        .lines()
+        .filter(|line| line.contains(named))
+        .filter_map(|line| line.split_whitespace().next()?.parse().ok())
+        .collect()
+}
+
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
 fn build_fake_server(folder: &Path) -> PathBuf {
@@ -59,15 +74,24 @@ impl Bench {
         let server = build_fake_server(folder.path());
         let mut config = ServerInstanceConfig::new("Fake", ServerType::MlxLm, free_port(), server.to_str().unwrap());
         config.selected_model_key = Some("fake-model".into());
-        FilePersistence::new(folder.path().join(STATE_FILE_NAME)).save_instances(std::slice::from_ref(&config)).unwrap();
-        Self { folder, config, loading_ms, shell: SHELL_WITHOUT_A_PATH.into() }
+        let bench = Self { folder, config, loading_ms, shell: SHELL_WITHOUT_A_PATH.into() };
+        bench.save(std::slice::from_ref(&bench.config));
+        bench
+    }
+
+    fn save(&self, configs: &[ServerInstanceConfig]) {
+        FilePersistence::new(self.folder.path().join(STATE_FILE_NAME)).save_instances(configs).unwrap();
+    }
+
+    fn add_instance(&self, name: &str, port: u16) {
+        let mut config = ServerInstanceConfig::new(name, ServerType::MlxLm, port, self.config.executable_path.clone());
+        config.selected_model_key = self.config.selected_model_key.clone();
+        self.save(&[self.config.clone(), config]);
     }
 
     fn use_executable(&mut self, executable: &str) {
         self.config.executable_path = executable.into();
-        FilePersistence::new(self.folder.path().join(STATE_FILE_NAME))
-            .save_instances(std::slice::from_ref(&self.config))
-            .unwrap();
+        self.save(std::slice::from_ref(&self.config));
     }
 
     fn use_slow_shell_that_adds(&mut self, extra_folder: &Path) {
@@ -81,15 +105,40 @@ impl Bench {
         self.shell = shell;
     }
 
-    fn localbar(&self, args: &[&str]) -> Output {
+    fn launch_record(&self) -> PathBuf {
+        self.folder.path().join("launches")
+    }
+
+    fn launches(&self) -> usize {
+        std::fs::read_to_string(self.launch_record()).unwrap_or_default().lines().count()
+    }
+
+    fn begin(&self, args: &[&str]) -> Child {
         Command::new(env!("CARGO_BIN_EXE_localbar"))
             .env("FAKE_SERVER_LOADING_MS", self.loading_ms)
+            .env("FAKE_SERVER_LAUNCHES", self.launch_record())
             .env("SHELL", &self.shell)
             .arg("--data-dir")
             .arg(self.folder.path())
             .args(args)
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap()
+    }
+
+    fn localbar(&self, args: &[&str]) -> Output {
+        self.begin(args).wait_with_output().unwrap()
+    }
+
+    fn all_at_once(&self, commands: &[&[&str]]) -> Vec<Output> {
+        let running: Vec<Child> = commands.iter().map(|args| self.begin(args)).collect();
+        running.into_iter().map(|child| child.wait_with_output().unwrap()).collect()
+    }
+
+    fn port_is_locked(&self) -> bool {
+        let lock = self.folder.path().join("port-locks").join(format!("{}.lock", self.config.port));
+        File::open(lock).is_ok_and(|file| file.try_lock().is_err())
     }
 
     fn succeeds(&self, args: &[&str]) -> String {
@@ -115,6 +164,21 @@ impl Bench {
     }
 }
 
+fn eventually(condition: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + RUNNING_WAIT;
+    while !condition() {
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+    true
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 #[test]
 fn a_server_is_started_seen_and_stopped_by_separate_commands() {
     let bench = Bench::new();
@@ -137,14 +201,99 @@ fn a_server_is_started_seen_and_stopped_by_separate_commands() {
 }
 
 #[test]
-fn stopping_a_server_that_is_still_loading_says_it_may_be_loading() {
-    let bench = Bench::loading_for(SLOW_LOADING_MS);
+fn a_server_that_is_still_loading_is_shown_as_starting_and_stopped_by_separate_commands() {
+    let bench = Bench::loading_for(STILL_LOADING_MS);
     let started = bench.succeeds(&["start", "Fake"]);
-    let stopped = bench.succeeds(&["stop", "Fake"]);
-    bench.status_until("Running");
-    assert!(started.contains("don't start it again"), "{started}");
-    assert!(stopped.contains("may still be loading"), "{stopped}");
+    assert!(eventually(|| bench.launches() == 1));
+    let status = bench.succeeds(&["status"]);
+    let pid: u32 = std::fs::read_to_string(bench.launch_record()).unwrap().trim().parse().unwrap();
+    assert!(status.contains("Starting") && status.contains(&pid.to_string()), "{status}");
+    assert!(started.contains(&pid.to_string()), "{started}");
+    assert!(bench.succeeds(&["start", "Fake"]).contains("already starting"));
     assert!(bench.succeeds(&["stop", "Fake"]).contains("Stopped"));
+    assert!(!OsProcessHost.alive(pid));
+    assert!(bench.succeeds(&["status"]).contains("Stopped"));
+    assert_eq!(bench.launches(), 1);
+}
+
+#[test]
+fn a_running_server_is_still_found_and_stopped_after_its_instance_moved_to_another_port() {
+    let mut bench = Bench::new();
+    bench.succeeds(&["start", "Fake"]);
+    bench.status_until("Running");
+    bench.config.port = free_port();
+    bench.save(std::slice::from_ref(&bench.config));
+    assert!(bench.succeeds(&["status"]).contains("Running"));
+    assert!(bench.succeeds(&["start", "Fake"]).contains("already running"));
+    assert!(bench.succeeds(&["stop", "Fake"]).contains("Stopped"));
+    assert!(processes_naming(bench.folder.path()).is_empty());
+}
+
+#[test]
+fn simultaneous_start_commands_launch_one_server_and_all_succeed() {
+    for loading_ms in ["0", STILL_LOADING_MS] {
+        let bench = Bench::loading_for(loading_ms);
+        for round in 1..=ROUNDS {
+            let outputs = bench.all_at_once(&[&["start", "Fake"][..]; SIMULTANEOUS_STARTS]);
+            assert!(outputs.iter().all(|o| o.status.success()), "{outputs:?}");
+            let said = |words: &str| outputs.iter().filter(|o| text(&o.stdout).contains(words)).count();
+            assert_eq!((said("Launched"), said("is already")), (1, SIMULTANEOUS_STARTS - 1), "{outputs:?}");
+            assert!(eventually(|| bench.launches() == round));
+            bench.succeeds(&["stop", "Fake"]);
+            assert_eq!(bench.launches(), round);
+        }
+    }
+}
+
+#[test]
+fn simultaneous_starts_of_two_instances_on_one_port_launch_one_and_name_it_to_the_other() {
+    let bench = Bench::loading_for(STILL_LOADING_MS);
+    bench.add_instance("Second", bench.config.port);
+    for round in 1..=ROUNDS {
+        let outputs = bench.all_at_once(&[&["start", "Fake"], &["start", "Second"]]);
+        let (winner, loser) = if outputs[0].status.success() { ("Fake", &outputs[1]) } else { ("Second", &outputs[0]) };
+        assert!(!loser.status.success(), "{outputs:?}");
+        assert!(text(&loser.stderr).contains(&format!("is in use by \"{winner}\"")), "{outputs:?}");
+        assert!(eventually(|| bench.launches() == round));
+        bench.succeeds(&["stop", winner]);
+        assert_eq!(bench.launches(), round);
+    }
+}
+
+#[test]
+fn the_started_server_does_not_hold_the_port_lock() {
+    let bench = Bench::loading_for(STILL_LOADING_MS);
+    bench.succeeds(&["start", "Fake"]);
+    assert!(eventually(|| bench.launches() == 1));
+    assert!(!bench.port_is_locked());
+}
+
+#[test]
+fn a_start_that_is_killed_releases_its_port_and_never_held_up_other_ports() {
+    let bench = Bench::new();
+    bench.add_instance("Elsewhere", free_port());
+    let never_answers = TcpListener::bind(("127.0.0.1", bench.config.port)).unwrap();
+    let mut stuck = bench.begin(&["start", "Fake"]);
+    assert!(eventually(|| bench.port_is_locked()));
+    bench.succeeds(&["start", "Elsewhere"]);
+    assert!(bench.port_is_locked());
+    assert!(stuck.try_wait().unwrap().is_none());
+
+    stuck.kill().unwrap();
+    stuck.wait().unwrap();
+    assert!(!bench.port_is_locked());
+    drop(never_answers);
+    assert!(bench.succeeds(&["start", "Fake"]).contains("Launched"));
+}
+
+#[test]
+fn the_bench_leaves_no_process_behind_even_if_the_server_never_finished_loading() {
+    let bench = Bench::loading_for(STILL_LOADING_MS);
+    let folder = bench.folder.path().to_path_buf();
+    bench.succeeds(&["start", "Fake"]);
+    assert_eq!(processes_naming(&folder).len(), 1);
+    drop(bench);
+    assert!(processes_naming(&folder).is_empty());
 }
 
 #[test]

@@ -1,0 +1,97 @@
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::port_lock::HeldPorts;
+use crate::driver::ServerDriver;
+use crate::host::ProcessHost;
+
+const NOTE_EXTENSION: &str = "json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchNote {
+    pub instance_id: Uuid,
+    pub port: u16,
+    pub pid: u32,
+    pub process_start_time: u64,
+    pub boot_id: String,
+    pub launched_at: SystemTime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotedProcess {
+    Live { pid: u32 },
+    Exited,
+    BeforeReboot,
+}
+
+impl LaunchNote {
+    pub fn check(&self, host: &dyn ProcessHost, driver: &dyn ServerDriver) -> Result<NotedProcess, String> {
+        if host.boot_id()? != self.boot_id {
+            return Ok(NotedProcess::BeforeReboot);
+        }
+        if host.start_time(self.pid) == Ok(self.process_start_time) {
+            return Ok(NotedProcess::Live { pid: self.pid });
+        }
+        if host.alive(self.pid) {
+            return Ok(NotedProcess::Exited);
+        }
+        let recognised = |pid: &u32| host.args(*pid).is_some_and(|args| driver.recognises_process(&args));
+        let server = host.group_members(self.pid)?.into_iter().find(recognised);
+        Ok(server.map_or(NotedProcess::Exited, |pid| NotedProcess::Live { pid }))
+    }
+}
+
+pub struct LaunchNotes {
+    folder: PathBuf,
+}
+
+impl LaunchNotes {
+    pub fn new(folder: PathBuf) -> Self {
+        Self { folder }
+    }
+
+    pub fn read(&self, id: Uuid) -> Option<LaunchNote> {
+        let text = std::fs::read(self.path(id)).ok()?;
+        serde_json::from_slice(&text).ok().filter(|note: &LaunchNote| note.instance_id == id)
+    }
+
+    pub fn write_new(&self, note: &LaunchNote, held: &HeldPorts) -> Result<(), String> {
+        require(held, note.port)?;
+        let text = serde_json::to_vec(note).map_err(|e| e.to_string())?;
+        create(&self.folder, &self.path(note.instance_id), &text)
+            .map_err(|e| format!("couldn't write the launch note: {e}"))
+    }
+
+    pub fn delete(&self, id: Uuid, held: &HeldPorts) -> Result<(), String> {
+        if let Some(note) = self.read(id) {
+            require(held, note.port)?;
+        }
+        match std::fs::remove_file(self.path(id)) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(format!("couldn't delete the launch note: {e}")),
+            _ => Ok(()),
+        }
+    }
+
+    fn path(&self, id: Uuid) -> PathBuf {
+        self.folder.join(id.to_string()).with_extension(NOTE_EXTENSION)
+    }
+}
+
+fn require(held: &HeldPorts, port: u16) -> Result<(), String> {
+    if held.cover(port) {
+        return Ok(());
+    }
+    Err(format!("the launch note names port {port}, which another LocalBar process may be using; try again"))
+}
+
+fn create(folder: &Path, path: &Path, text: &[u8]) -> std::io::Result<()> {
+    std::fs::create_dir_all(folder)?;
+    let mut temp = tempfile::NamedTempFile::new_in(folder)?;
+    temp.write_all(text)?;
+    temp.persist_noclobber(path)?;
+    Ok(())
+}
