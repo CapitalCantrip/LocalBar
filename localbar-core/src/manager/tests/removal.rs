@@ -23,7 +23,7 @@ impl Bench {
     fn removed_with_server_left_to_others(&self, id: Uuid) -> (u16, Vec<String>) {
         let Ok(Removal::ServerLeftToOthers(left)) = self.manager.remove(id) else { panic!("no other instance named") };
         assert!(!self.manages(id));
-        assert_eq!(left.name, "Work");
+        assert_eq!((left.name.as_str(), left.stop_failure), ("Work", None));
         (left.port, left.others)
     }
 }
@@ -150,7 +150,7 @@ fn the_message_about_a_server_left_running_says_what_the_user_must_do() {
 fn the_message_about_a_server_left_to_other_instances_names_them() {
     let left = |others: &[&str]| {
         let others = others.iter().map(|name| name.to_string()).collect();
-        SharedServer { name: "Work".into(), port: PORT, others }.to_string()
+        SharedServer { name: "Work".into(), port: PORT, others, stop_failure: None }.to_string()
     };
     assert_eq!(
         left(&["Personal"]),
@@ -160,6 +160,20 @@ fn the_message_about_a_server_left_to_other_instances_names_them() {
         left(&["Personal", "Third"]),
         "\"Work\" was removed. The server on port 8080 is still running. \"Personal\", \"Third\" use that port too, so it may be one of theirs."
     );
+}
+
+#[test]
+fn the_message_about_a_server_that_would_not_stop_gives_the_reason_and_names_the_others() {
+    let left = |others: &[&str]| {
+        let others = others.iter().map(|name| name.to_string()).collect();
+        let stop_failure = Some("it survived SIGKILL".into());
+        SharedServer { name: "Work".into(), port: PORT, others, stop_failure }.to_string()
+    };
+    assert_eq!(
+        left(&["Personal"]),
+        "\"Work\" was removed, but LocalBar couldn't stop its server, which is still running on port 8080. \"Personal\" uses that port too. Why it wasn't stopped: it survived SIGKILL"
+    );
+    assert!(left(&["Personal", "Third"]).contains("\"Personal\", \"Third\" use that port too."));
 }
 
 #[test]
@@ -273,6 +287,20 @@ fn a_loading_server_that_will_not_stop_is_not_left_to_an_instance_with_its_own_s
     assert!(b.removed_with_server_left(work).reason.contains("survived SIGKILL"));
     assert!(b.host.alive(server));
     assert_eq!(b.refreshed(personal), InstancePhase::Running);
+}
+
+#[test]
+fn a_server_that_will_not_stop_is_reported_as_such_even_if_another_instance_shows_it() {
+    for (other_type, launched) in [(ServerType::MlxLm, true), (ServerType::External, false)] {
+        let (b, work, _) = pair([ServerType::MlxLm, other_type], PORT);
+        let server = if launched { b.launch(work) } else { b.server_started_by_hand(PORT) };
+        b.become_healthy(server);
+        b.host.make_unstoppable();
+        let removal = b.manager.remove(work).unwrap();
+        let Removal::ServerLeftToOthers(left) = removal else { panic!("no other instance named") };
+        assert_eq!(left.others, ["Personal"]);
+        assert!(left.stop_failure.unwrap().contains("survived SIGKILL"));
+    }
 }
 
 #[test]

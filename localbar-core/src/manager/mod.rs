@@ -71,12 +71,20 @@ pub struct SharedServer {
     pub name: String,
     pub port: u16,
     pub others: Vec<String>,
+    pub stop_failure: Option<String>,
 }
 
 impl fmt::Display for SharedServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { name, port, others } = self;
+        let Self { name, port, others, stop_failure } = self;
         let names = others.iter().map(|other| format!("\"{other}\"")).collect::<Vec<_>>().join(", ");
+        if let Some(failure) = stop_failure {
+            let also = if others.len() == 1 { "uses" } else { "use" };
+            return write!(
+                f,
+                "\"{name}\" was removed, but LocalBar couldn't stop its server, which is still running on port {port}. {names} {also} that port too. Why it wasn't stopped: {failure}"
+            );
+        }
         let whose = match others.as_slice() {
             [_] => "uses that port too, so it may be that instance's server",
             _ => "use that port too, so it may be one of theirs",
@@ -168,6 +176,10 @@ impl From<String> for StopFailure {
 impl StopFailure {
     fn survived(reason: String) -> Self {
         Self { reason, server_survived: true }
+    }
+
+    fn of_survivor(self) -> Option<String> {
+        self.server_survived.then_some(self.reason)
     }
 }
 
@@ -274,13 +286,13 @@ impl InstanceManager {
         self.remember_note(id, subject.note.clone());
         let left = self.stop_before_removal(&subject, &held);
         self.lock().registry.remove_and_save(id)?;
-        let Some((server, reason)) = left else { return Ok(Removal::Removed) };
+        let Some((server, failure)) = left else { return Ok(Removal::Removed) };
         let ServerInstanceConfig { name, host, .. } = subject.config;
         let others = self.others_showing(server, &host);
         Ok(if others.is_empty() {
-            Removal::ServerLeftRunning(LeftServer { name, port: server.port, reason })
+            Removal::ServerLeftRunning(LeftServer { name, port: server.port, reason: failure.reason })
         } else {
-            Removal::ServerLeftToOthers(SharedServer { name, port: server.port, others })
+            Removal::ServerLeftToOthers(SharedServer { name, port: server.port, others, stop_failure: failure.of_survivor() })
         })
     }
 
@@ -644,7 +656,7 @@ impl InstanceManager {
         subject.driver.health_check(&subject.config) == HealthStatus::Healthy
     }
 
-    fn stop_before_removal(&self, subject: &Subject, held: &HeldPorts) -> Option<(LiveServer, String)> {
+    fn stop_before_removal(&self, subject: &Subject, held: &HeldPorts) -> Option<(LiveServer, StopFailure)> {
         let ServerInstanceConfig { id, port, .. } = subject.config;
         let was_stopped = self.shows_stopped(id);
         if was_stopped && self.server_left(subject, was_stopped).is_none() {
@@ -658,7 +670,7 @@ impl InstanceManager {
         let survivor = stopped.as_ref().is_err_and(|failure| failure.server_survived);
         let unseen = survivor.then_some(LiveServer { port: noted_port.unwrap_or(port), listening: false });
         let left = self.server_left_now(id, was_stopped).or(unseen)?;
-        Some((left, stopped.map_or_else(|failure| failure.reason, |_| lifecycle::not_started_here_message(left.port))))
+        Some((left, stopped.err().unwrap_or_else(|| lifecycle::not_started_here_message(left.port).into())))
     }
 
     fn shows_stopped(&self, id: Uuid) -> bool {
