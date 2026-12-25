@@ -20,7 +20,7 @@ pub(super) fn port_conflict() -> InstanceErrorKind {
     InstanceErrorKind::PortConflict { port: PORT }
 }
 
-fn mid_switch(outcome: Option<Result<(), String>>) -> (Bench, Uuid) {
+pub(super) fn mid_switch(outcome: Option<Result<(), String>>) -> (Bench, Uuid) {
     let config = instance("Work", ServerType::Ollama, PORT);
     let id = config.id;
     let mut registry = registry_of(Box::new(InMemoryPersistence::default()), &[config]);

@@ -455,6 +455,22 @@ fn unnoted_phase(reg: &InstanceRegistry, id: Uuid, driver: &dyn ServerDriver, se
     shared_port_error(reg, id).unwrap_or(InstancePhase::Running)
 }
 
+pub fn refuse_move_with_live_server(
+    reg: &InstanceRegistry,
+    id: Uuid,
+    driver: &dyn ServerDriver,
+    seen: &Sighting,
+) -> Result<(), String> {
+    let config = reg.get_config(id).ok_or_else(|| format!("no instance with id {id}"))?;
+    let may_be_idle = matches!(reg.get_phase(id), Some(InstancePhase::Stopped | InstancePhase::Error(_)));
+    let server_alive =
+        matches!(seen.note, NoteSeen::Live(_)) || unnoted_phase(reg, id, driver, seen) == InstancePhase::Running;
+    if may_be_idle && !server_alive {
+        return Ok(());
+    }
+    Err(format!("\"{}\" still has a server running, so its host or port can't change; stop it first", config.name))
+}
+
 fn server_vanished(driver: &dyn ServerDriver, seen: &Sighting) -> bool {
     !seen.note_changed_elsewhere && (!driver.manages_lifecycle() || !seen.port.port_open)
 }

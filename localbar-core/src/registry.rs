@@ -97,6 +97,17 @@ impl InstanceRegistry {
         }
     }
 
+    pub(crate) fn move_and_save(&mut self, id: Uuid, host: &str, port: u16) -> Result<(), String> {
+        let before = self.get_config(id).cloned();
+        self.update_config(id, |config| {
+            config.host = host.to_string();
+            config.port = port;
+        })?;
+        self.save().inspect_err(|_| {
+            before.into_iter().for_each(|old| drop(self.update_config(id, |config| *config = old)));
+        })
+    }
+
     pub fn all_configs(&self) -> impl Iterator<Item = &ServerInstanceConfig> {
         self.instances.iter().map(|r| &r.config)
     }

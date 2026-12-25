@@ -194,8 +194,10 @@ impl InstanceManager {
         }
     }
 
-    pub fn change_endpoint(&self, _id: Uuid, _host: &str, _port: u16) -> Result<(), String> {
-        Err(NOT_BUILT.to_string())
+    pub fn change_endpoint(&self, id: Uuid, host: &str, port: u16) -> Result<(), String> {
+        self.move_if_idle(id, host, port)?;
+        self.refresh_instance(id);
+        Ok(())
     }
 
     pub fn remove(&self, _id: Uuid) -> Result<(), String> {
@@ -551,6 +553,19 @@ impl InstanceManager {
 
     fn answers(&self, subject: &Subject) -> bool {
         subject.driver.health_check(&subject.config) == HealthStatus::Healthy
+    }
+
+    fn move_if_idle(&self, id: Uuid, host: &str, port: u16) -> Result<(), String> {
+        let _held = self.hold_ports(id)?;
+        self.refresh_instance(id);
+        let _turn = self.take_turn(id);
+        let subject = self.subject(id)?;
+        let seen = self.sight(&subject)?;
+        let mut state = self.lock();
+        lifecycle::refuse_move_with_live_server(&state.registry, id, &*subject.driver, &seen)?;
+        state.registry.move_and_save(id, host, port)?;
+        lifecycle::accept_new_evidence(&mut state.registry, id);
+        Ok(())
     }
 
     fn refresh_instance(&self, id: Uuid) {

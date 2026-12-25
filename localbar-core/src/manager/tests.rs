@@ -1,3 +1,4 @@
+mod endpoint;
 mod launch_notes;
 mod refresh;
 mod stop;
@@ -381,13 +382,6 @@ fn the_next_refresh_is_soon_while_starting_and_slower_with_no_window_visible() {
     assert_eq!(b.manager.next_refresh_wait(false), Duration::from_secs(60));
     b.launch(id);
     assert_eq!(b.manager.next_refresh_wait(false), Duration::from_millis(500));
-}
-
-#[test]
-fn port_edits_and_removal_are_refused_until_they_are_built() {
-    let (b, id) = one_server();
-    assert!(b.manager.change_endpoint(id, "127.0.0.1", 9000).is_err());
-    assert!(b.manager.remove(id).is_err());
 }
 
 #[test]
