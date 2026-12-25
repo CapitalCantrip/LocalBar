@@ -31,11 +31,27 @@ struct Bench {
 
 impl Drop for Bench {
     fn drop(&mut self) {
-        let (commands, servers): (Vec<u32>, Vec<u32>) =
-            processes_naming(self.folder.path()).into_iter().partition(|pid| OsProcessHost.process_group(*pid) != Ok(*pid));
-        commands.into_iter().for_each(|pid| drop(OsProcessHost.stop(pid, Duration::ZERO)));
-        servers.into_iter().for_each(|pid| drop(OsProcessHost.stop_group(pid, Duration::ZERO)));
+        let folder = self.folder.path();
+        eventually(|| stop_all(processes_naming(folder).into_iter().filter(|pid| !leads_a_group(*pid))));
+        eventually(|| stop_all(processes_naming(folder).into_iter()));
     }
+}
+
+fn leads_a_group(pid: u32) -> bool {
+    OsProcessHost.process_group(pid) == Ok(pid)
+}
+
+fn stop_all(pids: impl Iterator<Item = u32>) -> bool {
+    let found: Vec<u32> = pids.collect();
+    for pid in &found {
+        let stopped = if leads_a_group(*pid) {
+            OsProcessHost.stop_group(*pid, Duration::ZERO)
+        } else {
+            OsProcessHost.stop(*pid, Duration::ZERO)
+        };
+        drop(stopped);
+    }
+    found.is_empty()
 }
 
 fn processes_naming(folder: &Path) -> Vec<u32> {
