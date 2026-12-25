@@ -1,5 +1,8 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::fs::{OpenOptions, Permissions};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 
 use crate::update_check::UpdateCheckOutcome;
 use crate::types::{AppSettings, DiscoveryConfig, ModelMemory, ModelMemoryKey, NamedProfile, ServerInstanceConfig};
@@ -98,6 +101,8 @@ impl Persistence for InMemoryPersistence {
 }
 
 pub const STATE_FILE_NAME: &str = "state.json";
+const TEMP_FILE_PREFIX: &str = ".state.json.";
+const NEW_FILE_MODE_BEFORE_UMASK: u32 = 0o666;
 const APP_IDENTIFIER: &str = "com.localbar.app";
 const READ_ONLY_REFUSAL: &str = "saved settings are read-only here; change them in the LocalBar app";
 
@@ -199,6 +204,31 @@ struct StorageFile {
     last_update_outcome: Option<UpdateCheckOutcome>,
 }
 
+fn replace_file(path: &Path, contents: &str) -> std::io::Result<()> {
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let permissions = permissions_if_writable(&target)?;
+    let folder = target.parent().unwrap_or(Path::new("."));
+    let mut temp = tempfile::Builder::new()
+        .prefix(TEMP_FILE_PREFIX)
+        .permissions(Permissions::from_mode(NEW_FILE_MODE_BEFORE_UMASK))
+        .tempfile_in(folder)?;
+    temp.write_all(contents.as_bytes())?;
+    if let Some(permissions) = permissions {
+        temp.as_file().set_permissions(permissions)?;
+    }
+    temp.as_file().sync_all()?;
+    temp.persist(&target)?;
+    Ok(())
+}
+
+fn permissions_if_writable(path: &Path) -> std::io::Result<Option<Permissions>> {
+    match OpenOptions::new().write(true).open(path) {
+        Ok(file) => Ok(Some(file.metadata()?.permissions())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 impl FilePersistence {
     pub fn new(path: PathBuf) -> Self {
         Self { path }
@@ -218,7 +248,7 @@ impl FilePersistence {
         }
         serde_json::to_string_pretty(file)
             .map_err(|e| e.to_string())
-            .and_then(|json| std::fs::write(&self.path, json).map_err(|e| e.to_string()))
+            .and_then(|json| replace_file(&self.path, &json).map_err(|e| format!("state.json save error: {e}")))
     }
 }
 
@@ -297,6 +327,8 @@ impl Persistence for FilePersistence {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+
     use super::*;
     use crate::types::{CanonicalParam, NamedProfile, ParamValue, ParamValues, ServerInstanceConfig, ServerType};
     use crate::update_check::UpdateCheckOutcome;
@@ -308,6 +340,111 @@ mod tests {
 
     fn named_profile() -> NamedProfile {
         NamedProfile { id: Uuid::new_v4(), name: "p".into(), params: ParamValues::default(), server_type: None }
+    }
+
+    fn saved_state(dir: &Path) -> (PathBuf, FilePersistence) {
+        let path = dir.join(STATE_FILE_NAME);
+        let mut p = FilePersistence::new(path.clone());
+        p.save_instances(&[ollama_config()]).unwrap();
+        (path, p)
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect()
+    }
+
+    #[test]
+    fn a_save_replaces_the_file_instead_of_writing_into_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut p) = saved_state(dir.path());
+        let before = std::fs::read_to_string(&path).unwrap();
+        let mut opened_before = std::fs::File::open(&path).unwrap();
+
+        p.save_instances(&[]).unwrap();
+
+        let mut still_seen = String::new();
+        opened_before.read_to_string(&mut still_seen).unwrap();
+        assert_eq!(still_seen, before);
+        assert!(p.load_instances().unwrap().is_empty());
+        assert_eq!(file_names(dir.path()), [STATE_FILE_NAME]);
+    }
+
+    #[test]
+    fn when_the_temporary_file_cannot_be_written_the_old_file_stays_and_the_error_is_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut p) = saved_state(dir.path());
+        let before = std::fs::read(&path).unwrap();
+
+        set_mode(dir.path(), 0o555);
+        let result = p.save_instances(&[]);
+        set_mode(dir.path(), 0o755);
+
+        assert!(result.unwrap_err().starts_with("state.json save error"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn a_temporary_file_left_by_a_crash_affects_neither_loading_nor_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut p) = saved_state(dir.path());
+        let leftover = dir.path().join(format!("{TEMP_FILE_PREFIX}abc123"));
+        std::fs::write(&leftover, "{\"instances\": [").unwrap();
+        set_mode(&leftover, 0o444);
+
+        assert_eq!(p.load_instances().unwrap().len(), 1);
+        p.save_instances(&[]).unwrap();
+        assert!(p.load_instances().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_save_keeps_the_files_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut p) = saved_state(dir.path());
+        for mode in [0o600, 0o664] {
+            set_mode(&path, mode);
+            p.save_instances(&[]).unwrap();
+            assert_eq!(mode_of(&path), mode);
+        }
+    }
+
+    #[test]
+    fn a_first_save_gives_the_file_the_same_permissions_as_any_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = saved_state(dir.path());
+        let ordinary = dir.path().join("ordinary");
+        std::fs::write(&ordinary, "").unwrap();
+        assert_eq!(mode_of(&path), mode_of(&ordinary));
+    }
+
+    #[test]
+    fn a_write_protected_file_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut p) = saved_state(dir.path());
+        set_mode(&path, 0o444);
+        assert!(p.save_instances(&[]).is_err());
+        assert_eq!(p.load_instances().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_save_through_a_link_updates_the_linked_file_and_keeps_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (real, _) = saved_state(elsewhere.path());
+        let link = dir.path().join(STATE_FILE_NAME);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        FilePersistence::new(link.clone()).save_instances(&[]).unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(FilePersistence::new(real).load_instances().unwrap().is_empty());
     }
 
     #[test]
