@@ -126,7 +126,7 @@ This settles the three questions *Consequences* left open for S1a, and how the p
 ### Noticing servers started or stopped elsewhere
 
 - The manager has one `refresh`, which works out what each instance's server is doing from its note and its port. It replaces the start poll and the adopted poll. The model switch poll stays until T4.
-- Refresh leaves an instance alone while this manager is stopping it or switching its model. `StopFailed` stays until the user acts, as D6's #75 addendum says. Other errors stay until the user acts or the server is seen healthy.
+- Refresh leaves an instance alone while this manager is stopping it or switching its model. Errors that come from the note and the port are worked out again at every refresh, so they clear when another LocalBar process stops or restarts the server. Errors from an action in this process stay: `StopFailed` until the user acts, as D6's #75 addendum says, and a failed launch or switch, or a server without a note that is no longer reachable, until the user acts or the server is seen healthy. Another process writing or deleting the instance's note counts as the user acting.
 - The manager starts no timers or threads. It says how long to wait before the next refresh, and the caller waits. The clock is injected, so tests do not sleep. Refresh also reaps servers this process started.
 - The wait is 500 ms while an instance is Starting (today's start poll), 5 seconds while a LocalBar window is visible, and 60 seconds otherwise, which keeps the menu bar icon at most about a minute behind. The app also refreshes when the tray popover opens, when the Settings window gains focus, and before Start, Stop, Quit, removing an instance or changing its host or port. The command line refreshes once per command.
 - A live note without a healthy server shows as Starting, then as `Error(HealthCheckFailed)` once the startup timeout has passed since the noted start. The server is left alive, unlike in D5, because a large model may still be loading. Stop works in both, and the instance becomes Running if the server answers later.
@@ -138,6 +138,7 @@ This settles the three questions *Consequences* left open for S1a, and how the p
 - The rejected PID-file alternative, in part. Its objection was a stale PID naming an unrelated process, which the start time rules out.
 - D5's shutdown when the startup timeout passes.
 - D20's rule that host and port change only while Stopped: they may also change in an error with no server left alive, since changing the port is how a port conflict is fixed.
+- D20's rule that an instance is active in any phase but Stopped: in an error with no server left alive it does not hold its port, so a crashed server never blocks another instance on that port.
 - The in-memory record stays, for one purpose more than reaping: it says which servers this app session started, which quit needs.
 
 ### A shared port with no launch note
