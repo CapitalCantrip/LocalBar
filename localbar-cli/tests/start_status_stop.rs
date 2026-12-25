@@ -363,6 +363,23 @@ fn the_server_on_a_port_is_found_when_the_path_lacks_the_folder_of_the_listener_
 }
 
 #[test]
+fn a_started_server_beside_a_process_with_a_lower_pid_on_its_port_is_running_and_stopped() {
+    let bench = Bench::new();
+    bench.succeeds(&["start", "Fake"]);
+    bench.status_until("Running");
+    let server = bench.server_pid();
+    let Ok(_stranger) = TcpListener::bind(("::1", bench.config.port)) else { return };
+    let mut both = [std::process::id(), server];
+    both.sort_unstable();
+    assert_eq!(OsProcessHost.listeners_on(bench.config.port), Ok(both.to_vec()));
+    let status = bench.succeeds(&["status"]);
+    assert!(status.contains("Running") && status.contains(&server.to_string()), "{status}");
+    assert!(bench.succeeds(&["start", "Fake"]).contains("already running"));
+    assert_eq!(bench.succeeds(&["stop", "Fake"]), "Stopped \"Fake\".\n");
+    assert!(!OsProcessHost.alive(server));
+}
+
+#[test]
 fn a_started_server_is_running_and_can_be_stopped_when_the_listener_lookup_fails() {
     let mut bench = Bench::new();
     bench.break_the_listener_lookup();

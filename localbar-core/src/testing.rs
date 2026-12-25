@@ -138,8 +138,8 @@ impl ServerDriver for MockDriver {
         self.health_status.clone()
     }
 
-    fn recognises_process(&self, _command_line: &str) -> bool {
-        self.recognises_process
+    fn recognises_process(&self, command_line: &str) -> bool {
+        self.recognises_process && command_line != UNRELATED_PROCESS
     }
 
     fn manages_lifecycle(&self) -> bool {
@@ -217,6 +217,7 @@ impl Clock for HandClock {
     }
 }
 
+pub const UNRELATED_PROCESS: &str = "an unrelated process";
 const FIRST_FAKE_PID: u32 = 1000;
 const THIS_MACHINE: &str = "127.0.0.1";
 
@@ -229,7 +230,7 @@ struct FakeProcess {
 #[derive(Default)]
 struct FakeProcesses {
     running: HashMap<u32, FakeProcess>,
-    listeners: HashMap<u16, u32>,
+    listeners: HashMap<u16, Vec<u32>>,
     ports_with_no_visible_owner: HashSet<u16>,
     spawned: Vec<SpawnSpec>,
     stopped: Vec<u32>,
@@ -286,7 +287,14 @@ impl FakeProcessHost {
     }
 
     pub fn listen(&self, pid: u32, port: u16) {
-        self.processes.lock().unwrap().listeners.insert(port, pid);
+        self.processes.lock().unwrap().listeners.insert(port, vec![pid]);
+    }
+
+    pub fn listen_alongside(&self, pid: u32, port: u16) {
+        let mut processes = self.processes.lock().unwrap();
+        let listeners = processes.listeners.entry(port).or_default();
+        listeners.push(pid);
+        listeners.sort_unstable();
     }
 
     pub fn open_with_no_visible_owner(&self, port: u16) {
@@ -387,7 +395,8 @@ impl FakeProcesses {
 
     fn remove(&mut self, pid: u32) {
         self.running.remove(&pid);
-        self.listeners.retain(|_, listener| *listener != pid);
+        self.listeners.values_mut().for_each(|listeners| listeners.retain(|listener| *listener != pid));
+        self.listeners.retain(|_, listeners| !listeners.is_empty());
     }
 }
 
@@ -417,7 +426,7 @@ impl ProcessHost for FakeProcessHost {
         interrupt(&self.during_listener_lookup);
         let processes = self.probed();
         processes.listener_lookup_failure.clone().map_or(Ok(()), Err)?;
-        Ok(processes.listeners.get(&port).copied().into_iter().collect())
+        Ok(processes.listeners.get(&port).cloned().unwrap_or_default())
     }
 
     fn port_is_open(&self, host: &str, port: u16) -> bool {

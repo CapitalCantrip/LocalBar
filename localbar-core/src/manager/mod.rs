@@ -154,6 +154,19 @@ struct Neighbour {
     note: Option<LaunchNote>,
 }
 
+struct Listening {
+    owner: ListenerOwner,
+    may_be_its_own: ListenerLookup,
+}
+
+#[derive(Default)]
+struct Sorted {
+    own: Vec<Listener>,
+    unclaimed: Vec<Listener>,
+    noted_holder: Option<String>,
+    unreadable: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 enum StopTarget {
     NotedGroup(u32),
@@ -391,8 +404,7 @@ impl InstanceManager {
         let note = self.look_at_note(subject)?;
         let noted_port = if let NoteSeen::Live(server) = &note { Some(server.port) } else { None };
         let number = noted_port.unwrap_or(subject.config.port);
-        let port = self.probe(subject, number);
-        let owner = self.owner_of(subject, number, &port.listeners)?;
+        let (port, owner) = self.look_at_port(subject, number)?;
         let note_changed_elsewhere = subject.activity.last_note != subject.note;
         let shared_port = self.shared_port(subject.config.id);
         Ok(Sighting { note, note_changed_elsewhere, port, owner, shared_port })
@@ -412,16 +424,55 @@ impl InstanceManager {
         })
     }
 
-    fn owner_of(&self, subject: &Subject, port: u16, listeners: &ListenerLookup) -> Result<ListenerOwner, String> {
-        let Ok(listeners) = listeners else { return self.owner_by_notes(subject, port) };
-        let Some(listener) = listeners.first() else { return Ok(ListenerOwner::NoInstance) };
-        let group = self.host.process_group(listener.pid)?;
-        if self.live_note(subject)?.is_some_and(|(note, _)| note.pid == group) {
-            return Ok(ListenerOwner::ThisInstance);
+    fn look_at_port(&self, subject: &Subject, port: u16) -> Result<(PortProbe, ListenerOwner), String> {
+        let probe = self.probe(subject, port);
+        let Listening { owner, may_be_its_own } = self.attribute(subject, port, probe.listeners)?;
+        Ok((PortProbe { listeners: may_be_its_own, ..probe }, owner))
+    }
+
+    fn attribute(&self, subject: &Subject, port: u16, listeners: ListenerLookup) -> Result<Listening, String> {
+        let found = match listeners {
+            Ok(found) => found,
+            Err(reason) => {
+                return Ok(Listening { owner: self.owner_by_notes(subject, port)?, may_be_its_own: Err(reason) })
+            }
+        };
+        let own_group = self.live_note(subject)?.map(|(note, _)| note.pid);
+        let Sorted { own, unclaimed, noted_holder, unreadable } = self.sort_by_group(subject, own_group, found)?;
+        if !own.is_empty() {
+            return Ok(Listening { owner: ListenerOwner::ThisInstance, may_be_its_own: Ok(own) });
         }
-        let noted = self.live_neighbour(subject, |note| note.pid == group)?;
-        let holder = noted.or_else(|| only_neighbour_recognising(subject, port, listener));
-        Ok(holder.map_or(ListenerOwner::NoInstance, ListenerOwner::AnotherInstance))
+        let recognised = unclaimed.iter().any(|l| subject.driver.recognises_process(&l.command_line));
+        let owner = match (noted_holder, unreadable) {
+            _ if recognised && own_group.is_none() => ListenerOwner::NoInstance,
+            (Some(name), _) => ListenerOwner::AnotherInstance(name),
+            (None, Some(reason)) => return Err(reason),
+            (None, None) if recognised => ListenerOwner::NoInstance,
+            (None, None) => only_neighbour_recognising(subject, port, &unclaimed)
+                .map_or(ListenerOwner::NoInstance, ListenerOwner::AnotherInstance),
+        };
+        Ok(Listening { owner, may_be_its_own: Ok(unclaimed) })
+    }
+
+    fn sort_by_group(&self, subject: &Subject, own_group: Option<u32>, found: Vec<Listener>) -> Result<Sorted, String> {
+        let mut sorted = Sorted::default();
+        for listener in found {
+            let group = match self.host.process_group(listener.pid) {
+                Ok(group) => group,
+                Err(reason) => {
+                    sorted.unreadable = Some(reason);
+                    continue;
+                }
+            };
+            if own_group == Some(group) {
+                sorted.own.push(listener);
+            } else if let Some(name) = self.live_neighbour(subject, |note| note.pid == group)? {
+                sorted.noted_holder = Some(name);
+            } else {
+                sorted.unclaimed.push(listener);
+            }
+        }
+        Ok(sorted)
     }
 
     fn owner_by_notes(&self, subject: &Subject, port: u16) -> Result<ListenerOwner, String> {
@@ -450,14 +501,16 @@ impl InstanceManager {
         self.clock.now().duration_since(launched_at).unwrap_or_default()
     }
 
-    fn port_holder(&self, subject: &Subject, probe: &PortProbe) -> Result<Option<String>, String> {
+    fn look_for_holder(&self, subject: &Subject) -> Result<(PortProbe, Option<String>), String> {
         let ServerInstanceConfig { server_type, port, .. } = subject.config;
+        let (probe, owner) = self.look_at_port(subject, port)?;
         let someone_found = probe.listeners.as_ref().is_ok_and(|found| !found.is_empty());
-        match self.owner_of(subject, port, &probe.listeners)? {
-            ListenerOwner::AnotherInstance(name) => Ok(Some(name)),
-            _ if someone_found || server_type == ServerType::External => Ok(None),
-            _ => self.live_neighbour(subject, |note| note.port == port),
-        }
+        let holder = match owner {
+            ListenerOwner::AnotherInstance(name) => Some(name),
+            _ if someone_found || server_type == ServerType::External => None,
+            _ => self.live_neighbour(subject, |note| note.port == port)?,
+        };
+        Ok((probe, holder))
     }
 
     fn join(&self, subject: &Subject) -> Result<StartOutcome, String> {
@@ -497,9 +550,8 @@ impl InstanceManager {
 
     fn probe_unclaimed_port(&self, subject: &Subject) -> Result<PortProbe, String> {
         let ServerInstanceConfig { id, port, .. } = subject.config;
-        let probe = self.probe(subject, port);
-        let holder =
-            self.port_holder(subject, &probe).map_err(|e| self.start_failed(id, InstanceErrorKind::LaunchFailed, e))?;
+        let (probe, holder) =
+            self.look_for_holder(subject).map_err(|e| self.start_failed(id, InstanceErrorKind::LaunchFailed, e))?;
         if let Some(name) = holder {
             let message = lifecycle::port_conflict_message(port, Some(&name));
             return Err(self.start_failed(id, InstanceErrorKind::PortConflict { port }, message));
@@ -549,7 +601,7 @@ impl InstanceManager {
             return Ok(vec![]);
         }
         let described = |pid| Ok(Listener { pid, command_line: self.host.args(pid)?.unwrap_or_default() });
-        self.host.listeners_on(port)?.into_iter().take(1).map(described).collect()
+        self.host.listeners_on(port)?.into_iter().map(described).collect()
     }
 
     fn launch(&self, config: &ServerInstanceConfig, plan: LaunchPlan, held: &HeldPorts) -> Result<StartOutcome, String> {
@@ -642,21 +694,24 @@ impl InstanceManager {
 
     fn target_on_port(&self, subject: &Subject) -> Result<StopTarget, String> {
         let ServerInstanceConfig { id, server_type, port, .. } = subject.config;
-        let listeners = self.listeners(server_type, port);
-        if matches!(self.owner_of(subject, port, &listeners)?, ListenerOwner::AnotherInstance(_)) {
+        let Listening { owner, may_be_its_own } =
+            self.attribute(subject, port, self.listeners(server_type, port))?;
+        if matches!(owner, ListenerOwner::AnotherInstance(_)) {
             return Ok(StopTarget::NoServer);
         }
-        let recognised = lifecycle::recognised_pid(&*subject.driver, &listeners);
-        let serving = recognised.is_some() || self.answers(subject);
-        let shared = self.shared_port(id).filter(|_| serving);
-        Ok(match (shared, recognised, listeners) {
-            (Some(shared), ..) => StopTarget::OnSharedPort(shared),
-            (None, Some(pid), _) => StopTarget::FoundListener(pid),
-            (None, None, Err(reason)) if serving || self.host.port_is_open(&subject.config.host, port) => {
-                StopTarget::Unidentified(reason)
+        let recognised = lifecycle::recognised_pids(&*subject.driver, &may_be_its_own);
+        let serving = !recognised.is_empty() || self.answers(subject);
+        if let Some(shared) = self.shared_port(id).filter(|_| serving) {
+            return Ok(StopTarget::OnSharedPort(shared));
+        }
+        Ok(match (recognised.as_slice(), may_be_its_own) {
+            ([pid], _) => StopTarget::FoundListener(*pid),
+            ([], Err(reason)) if serving || self.host.port_is_open(&subject.config.host, port) => {
+                StopTarget::Unidentified(lifecycle::unidentified_server_message(port, &reason))
             }
-            (None, None, _) if serving => StopTarget::OutOfReach,
-            (None, None, _) => StopTarget::NoServer,
+            ([], _) if serving => StopTarget::OutOfReach,
+            ([], _) => StopTarget::NoServer,
+            (several, _) => StopTarget::Unidentified(lifecycle::several_servers_message(port, several)),
         })
     }
 
@@ -678,9 +733,7 @@ impl InstanceManager {
                 (StopKill::AdoptedPid, StopOutcome::Stopped)
             }
             StopTarget::OutOfReach => (StopKill::Nothing, StopOutcome::NotRunning),
-            StopTarget::Unidentified(reason) => {
-                return Err(lifecycle::unidentified_server_message(config.port, &reason).into());
-            }
+            StopTarget::Unidentified(message) => return Err(message.into()),
             StopTarget::NoServer | StopTarget::OnSharedPort(_) => (StopKill::NoServer, StopOutcome::NotRunning),
         };
         let port_still_open = self.host.port_is_open(&config.host, config.port);
@@ -818,11 +871,8 @@ fn shared_port(registry: &InstanceRegistry, id: Uuid) -> Option<SharedPort> {
     Some(SharedPort { port, message })
 }
 
-fn only_neighbour_recognising(subject: &Subject, port: u16, listener: &Listener) -> Option<String> {
-    let recognises = |driver: &dyn ServerDriver| driver.recognises_process(&listener.command_line);
-    if recognises(&*subject.driver) {
-        return None;
-    }
+fn only_neighbour_recognising(subject: &Subject, port: u16, listeners: &[Listener]) -> Option<String> {
+    let recognises = |driver: &dyn ServerDriver| listeners.iter().any(|l| driver.recognises_process(&l.command_line));
     let mut owners = subject.neighbours.iter().filter(|n| n.config.port == port && recognises(&*n.driver));
     owners.next().filter(|_| owners.next().is_none()).map(|n| n.config.name.clone())
 }

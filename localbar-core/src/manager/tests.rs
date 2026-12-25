@@ -4,6 +4,7 @@ mod lookup_failure;
 mod refresh;
 mod removal;
 mod saved_changes;
+mod several_listeners;
 mod stop;
 
 use std::sync::{Arc, Mutex};
@@ -15,7 +16,7 @@ use super::*;
 use crate::executable::ExecutableNotFound;
 use crate::lifecycle::STARTUP_TIMEOUT;
 use crate::persistence::{FilePersistence, InMemoryPersistence, Persistence, ReadOnlyPersistence, STATE_FILE_NAME};
-use crate::testing::{FakeProcessHost, HandClock, MockDriver};
+use crate::testing::{FakeProcessHost, HandClock, MockDriver, UNRELATED_PROCESS};
 
 const PORT: u16 = 8080;
 const PAST_THE_STARTUP_TIMEOUT: Duration = STARTUP_TIMEOUT.saturating_add(Duration::from_secs(1));

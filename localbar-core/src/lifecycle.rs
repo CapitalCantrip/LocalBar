@@ -106,7 +106,7 @@ pub fn finish_start(
     let config = &config;
 
     if probe.health == HealthStatus::Healthy {
-        let pid = recognised_pid(driver, &probe.listeners);
+        let pid = sole_recognised_pid(driver, &probe.listeners);
         let mut events = adopt_as_running(reg, id, pid);
         if driver.manages_lifecycle() {
             events.push(LifecycleEvent::Reconnected { id, pid });
@@ -149,12 +149,11 @@ fn handle_port_conflict(
     config: &crate::types::ServerInstanceConfig,
     listeners: &ListenerLookup,
 ) -> (Option<LaunchPlan>, Vec<LifecycleEvent>) {
-    if driver.manages_lifecycle() {
-        if let Some(pid) = recognised_pid(driver, listeners) {
-            let mut events = adopt_as_running(reg, id, Some(pid));
-            events.push(LifecycleEvent::Reconnected { id, pid: Some(pid) });
-            return (None, events);
-        }
+    if driver.manages_lifecycle() && !recognised_pids(driver, listeners).is_empty() {
+        let pid = sole_recognised_pid(driver, listeners);
+        let mut events = adopt_as_running(reg, id, pid);
+        events.push(LifecycleEvent::Reconnected { id, pid });
+        return (None, events);
     }
     let message = match listeners {
         Ok(_) => port_conflict_message(config.port, None),
@@ -163,8 +162,16 @@ fn handle_port_conflict(
     (None, error_events(reg, id, InstanceErrorKind::PortConflict { port: config.port }, &message))
 }
 
-pub fn recognised_pid(driver: &dyn ServerDriver, listeners: &ListenerLookup) -> Option<u32> {
-    listeners.as_ref().ok()?.iter().find(|l| driver.recognises_process(&l.command_line)).map(|l| l.pid)
+pub fn recognised_pids(driver: &dyn ServerDriver, listeners: &ListenerLookup) -> Vec<u32> {
+    let found = listeners.as_deref().unwrap_or_default().iter();
+    found.filter(|l| driver.recognises_process(&l.command_line)).map(|l| l.pid).collect()
+}
+
+fn sole_recognised_pid(driver: &dyn ServerDriver, listeners: &ListenerLookup) -> Option<u32> {
+    match recognised_pids(driver, listeners).as_slice() {
+        [pid] => Some(*pid),
+        _ => None,
+    }
 }
 
 fn adopt_as_running(reg: &mut InstanceRegistry, id: Uuid, listener_pid: Option<u32>) -> Vec<LifecycleEvent> {
@@ -532,7 +539,7 @@ fn server_vanished(driver: &dyn ServerDriver, seen: &Sighting) -> bool {
 }
 
 pub fn serves(driver: &dyn ServerDriver, port: &PortProbe) -> bool {
-    let recognised = driver.manages_lifecycle() && recognised_pid(driver, &port.listeners).is_some();
+    let recognised = driver.manages_lifecycle() && !recognised_pids(driver, &port.listeners).is_empty();
     recognised || port.health == HealthStatus::Healthy
 }
 
@@ -540,7 +547,7 @@ fn remember_pid(reg: &mut InstanceRegistry, id: Uuid, driver: &dyn ServerDriver,
     let pid = match (&seen.note, &seen.owner, &seen.port.listeners) {
         (NoteSeen::Live(_), ListenerOwner::ThisInstance, Ok(listeners)) => listeners.first().map(|l| l.pid),
         (NoteSeen::Live(server), ..) => Some(server.pid),
-        _ => recognised_pid(driver, &seen.port.listeners),
+        _ => sole_recognised_pid(driver, &seen.port.listeners),
     };
     match pid {
         Some(pid) => reg.set_adopted_pid(id, pid),
@@ -581,6 +588,13 @@ fn unknown_holder_message(port: u16, reason: &str) -> String {
 
 pub fn unidentified_server_message(port: u16, reason: &str) -> String {
     format!("LocalBar couldn't find out which process is using port {port}, so it stopped nothing: {reason}")
+}
+
+pub fn several_servers_message(port: u16, pids: &[u32]) -> String {
+    let pids = pids.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
+    format!(
+        "LocalBar recognises several servers on port {port} (PIDs {pids}) and can't tell which one is this instance's, so it stopped nothing. Stop the ones you don't need where you started them."
+    )
 }
 
 fn shared_port_phase(shared: &SharedPort) -> InstancePhase {

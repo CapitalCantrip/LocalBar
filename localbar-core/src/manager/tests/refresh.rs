@@ -50,7 +50,7 @@ impl Bench {
         self.refreshed_error(id).0
     }
 
-    fn shown_pid(&self, id: Uuid) -> Option<u32> {
+    pub(super) fn shown_pid(&self, id: Uuid) -> Option<u32> {
         self.manager.snapshot().into_iter().find(|s| s.id == id).unwrap().pid
     }
 
