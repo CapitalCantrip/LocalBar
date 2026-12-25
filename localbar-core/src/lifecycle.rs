@@ -599,11 +599,13 @@ pub enum StopKill {
     NoServer,
 }
 
+pub fn not_started_here_message(port: u16) -> String {
+    format!("LocalBar didn't start this server, so it wasn't stopped. It is still listening on port {port}.")
+}
+
 pub fn stop_outcome(kill: StopKill, port: u16, port_still_open: bool) -> Result<(), String> {
     match (kill, port_still_open) {
-        (StopKill::Nothing, true) => Err(format!(
-            "LocalBar didn't start this server, so it wasn't stopped. It is still listening on port {port}."
-        )),
+        (StopKill::Nothing, true) => Err(not_started_here_message(port)),
         (StopKill::AdoptedPid, true) => Err(format!("The server was stopped, but port {port} is still in use.")),
         (StopKill::NotedGroup | StopKill::NoServer, _) | (_, false) => Ok(()),
     }

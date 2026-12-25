@@ -1,5 +1,5 @@
 use super::launch_notes::{in_background, FINISH_WAIT, LONG_ENOUGH_TO_FINISH_IF_NOTHING_BLOCKS};
-use super::refresh::{pair, two_mlx_servers, OLLAMA_PORT, SHARED_PORT_MESSAGE};
+use super::refresh::{pair, two_mlx_servers, ANOTHER_MACHINE, OLLAMA_PORT, SHARED_PORT_MESSAGE};
 use super::*;
 
 const PID_NOBODY_CAN_LOOK_UP: u32 = 999_999;
@@ -137,6 +137,18 @@ fn the_message_about_a_server_left_running_says_what_the_user_must_do() {
         left.to_string(),
         "\"Work\" was removed, but its server is still running on port 8080. LocalBar no longer manages it, so you must stop it where you started it. Why it wasn't stopped: it survived SIGKILL"
     );
+}
+
+#[test]
+fn a_server_that_answers_on_another_machine_is_reported_even_if_its_port_cannot_be_probed() {
+    for server_type in [ServerType::External, ServerType::MlxLm] {
+        let mut config = instance("Work", server_type, PORT);
+        config.host = ANOTHER_MACHINE.into();
+        let b = bench(std::slice::from_ref(&config));
+        b.answer(HealthStatus::Healthy);
+        let left = b.removed_with_server_left(config.id);
+        assert!(left.reason.contains("LocalBar didn't start this server"), "{}", left.reason);
+    }
 }
 
 #[test]

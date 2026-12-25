@@ -606,6 +606,10 @@ impl InstanceManager {
             Err(_) => None,
         };
         match self.stop_server(subject, held) {
+            Ok(StopOutcome::NotRunning) if self.answers(subject) => {
+                let reason = lifecycle::not_started_here_message(port);
+                Removal::ServerLeftRunning(LeftServer { name: name.clone(), port, reason })
+            }
             Ok(_) => Removal::Removed,
             Err(reason) => {
                 Removal::ServerLeftRunning(LeftServer { name: name.clone(), port: noted_port.unwrap_or(port), reason })
