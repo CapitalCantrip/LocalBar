@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::driver::{HealthStatus, LaunchPlan, ServerDriver};
 use crate::host::{ProcessHost, SpawnError, SpawnSpec};
 use crate::lifecycle::{
-    self, EarlierLook, LifecycleEvent, Listener, ListenerOwner, LiveServer, NoteSeen, NotedServer, PortProbe,
+    self, EarlierLook, LifecycleEvent, Listener, ListenerLookup, ListenerOwner, LiveServer, NoteSeen, NotedServer, PortProbe,
     SharedPort, Sighting, StopKill,
 };
 use crate::net::is_local_ip;
@@ -159,6 +159,7 @@ enum StopTarget {
     NotedGroup(u32),
     FoundListener(u32),
     OutOfReach,
+    Unidentified(String),
     NoServer,
     OnSharedPort(SharedPort),
 }
@@ -391,7 +392,7 @@ impl InstanceManager {
         let noted_port = if let NoteSeen::Live(server) = &note { Some(server.port) } else { None };
         let number = noted_port.unwrap_or(subject.config.port);
         let port = self.probe(subject, number);
-        let owner = self.owner_of(subject, number, port.listener.as_ref())?;
+        let owner = self.owner_of(subject, number, &port.listeners)?;
         let note_changed_elsewhere = subject.activity.last_note != subject.note;
         let shared_port = self.shared_port(subject.config.id);
         Ok(Sighting { note, note_changed_elsewhere, port, owner, shared_port })
@@ -411,8 +412,9 @@ impl InstanceManager {
         })
     }
 
-    fn owner_of(&self, subject: &Subject, port: u16, listener: Option<&Listener>) -> Result<ListenerOwner, String> {
-        let Some(listener) = listener else { return Ok(ListenerOwner::NoInstance) };
+    fn owner_of(&self, subject: &Subject, port: u16, listeners: &ListenerLookup) -> Result<ListenerOwner, String> {
+        let Ok(listeners) = listeners else { return self.owner_by_notes(subject, port) };
+        let Some(listener) = listeners.first() else { return Ok(ListenerOwner::NoInstance) };
         let group = self.host.process_group(listener.pid)?;
         if self.live_note(subject)?.is_some_and(|(note, _)| note.pid == group) {
             return Ok(ListenerOwner::ThisInstance);
@@ -420,6 +422,14 @@ impl InstanceManager {
         let noted = self.live_neighbour(subject, |note| note.pid == group)?;
         let holder = noted.or_else(|| only_neighbour_recognising(subject, port, listener));
         Ok(holder.map_or(ListenerOwner::NoInstance, ListenerOwner::AnotherInstance))
+    }
+
+    fn owner_by_notes(&self, subject: &Subject, port: u16) -> Result<ListenerOwner, String> {
+        if self.live_note(subject)?.is_some_and(|(note, _)| note.port == port) {
+            return Ok(ListenerOwner::Unknown);
+        }
+        let noted = self.live_neighbour(subject, |note| note.port == port)?;
+        Ok(noted.map_or(ListenerOwner::Unknown, ListenerOwner::AnotherInstance))
     }
 
     fn live_neighbour(
@@ -442,9 +452,10 @@ impl InstanceManager {
 
     fn port_holder(&self, subject: &Subject, probe: &PortProbe) -> Result<Option<String>, String> {
         let ServerInstanceConfig { server_type, port, .. } = subject.config;
-        match self.owner_of(subject, port, probe.listener.as_ref())? {
+        let someone_found = probe.listeners.as_ref().is_ok_and(|found| !found.is_empty());
+        match self.owner_of(subject, port, &probe.listeners)? {
             ListenerOwner::AnotherInstance(name) => Ok(Some(name)),
-            _ if probe.listener.is_some() || server_type == ServerType::External => Ok(None),
+            _ if someone_found || server_type == ServerType::External => Ok(None),
             _ => self.live_neighbour(subject, |note| note.port == port),
         }
     }
@@ -527,17 +538,18 @@ impl InstanceManager {
         let healthy = health == HealthStatus::Healthy;
         let is_open = || self.host.port_is_open(&config.host, port);
         let open_at_first = healthy || is_open();
-        let listener = self.listener(subject.config.server_type, port);
-        let port_open = listener.is_some() || healthy || (open_at_first && is_open());
-        PortProbe { health, port_open, listener }
+        let listeners = self.listeners(subject.config.server_type, port);
+        let someone_found = listeners.as_ref().is_ok_and(|found| !found.is_empty());
+        let port_open = someone_found || healthy || (open_at_first && is_open());
+        PortProbe { health, port_open, listeners }
     }
 
-    fn listener(&self, server_type: ServerType, port: u16) -> Option<Listener> {
+    fn listeners(&self, server_type: ServerType, port: u16) -> ListenerLookup {
         if server_type == ServerType::External {
-            return None;
+            return Ok(vec![]);
         }
-        let pid = self.host.listener_on(port)?;
-        Some(Listener { pid, command_line: self.host.args(pid).unwrap_or_default() })
+        let described = |pid| Ok(Listener { pid, command_line: self.host.args(pid)?.unwrap_or_default() });
+        self.host.listeners_on(port)?.into_iter().take(1).map(described).collect()
     }
 
     fn launch(&self, config: &ServerInstanceConfig, plan: LaunchPlan, held: &HeldPorts) -> Result<StartOutcome, String> {
@@ -599,7 +611,10 @@ impl InstanceManager {
         let target = self.stop_target(subject, held);
         let found_by_port = matches!(
             target,
-            Ok(StopTarget::FoundListener(_) | StopTarget::OutOfReach | StopTarget::OnSharedPort(_))
+            Ok(StopTarget::FoundListener(_)
+                | StopTarget::OutOfReach
+                | StopTarget::Unidentified(_)
+                | StopTarget::OnSharedPort(_))
         );
         if let Ok(StopTarget::OnSharedPort(shared)) = target {
             let events = lifecycle::refuse_on_shared_port(&mut self.lock().registry, id, &shared);
@@ -619,22 +634,29 @@ impl InstanceManager {
             return Ok(StopTarget::NotedGroup(note.pid));
         }
         self.delete_note(&subject.config, held)?;
-        let ServerInstanceConfig { id, server_type, port, .. } = subject.config;
-        if server_type == ServerType::External {
+        if subject.config.server_type == ServerType::External {
             return Ok(StopTarget::OutOfReach);
         }
-        let listener = self.listener(server_type, port);
-        if matches!(self.owner_of(subject, port, listener.as_ref())?, ListenerOwner::AnotherInstance(_)) {
+        self.target_on_port(subject)
+    }
+
+    fn target_on_port(&self, subject: &Subject) -> Result<StopTarget, String> {
+        let ServerInstanceConfig { id, server_type, port, .. } = subject.config;
+        let listeners = self.listeners(server_type, port);
+        if matches!(self.owner_of(subject, port, &listeners)?, ListenerOwner::AnotherInstance(_)) {
             return Ok(StopTarget::NoServer);
         }
-        let recognised = lifecycle::recognised_pid(&*subject.driver, listener.as_ref());
-        if recognised.is_none() && !self.answers(subject) {
-            return Ok(StopTarget::NoServer);
-        }
-        Ok(match (self.shared_port(id), recognised) {
-            (Some(shared), _) => StopTarget::OnSharedPort(shared),
-            (None, Some(pid)) => StopTarget::FoundListener(pid),
-            (None, None) => StopTarget::OutOfReach,
+        let recognised = lifecycle::recognised_pid(&*subject.driver, &listeners);
+        let serving = recognised.is_some() || self.answers(subject);
+        let shared = self.shared_port(id).filter(|_| serving);
+        Ok(match (shared, recognised, listeners) {
+            (Some(shared), ..) => StopTarget::OnSharedPort(shared),
+            (None, Some(pid), _) => StopTarget::FoundListener(pid),
+            (None, None, Err(reason)) if serving || self.host.port_is_open(&subject.config.host, port) => {
+                StopTarget::Unidentified(reason)
+            }
+            (None, None, _) if serving => StopTarget::OutOfReach,
+            (None, None, _) => StopTarget::NoServer,
         })
     }
 
@@ -656,6 +678,9 @@ impl InstanceManager {
                 (StopKill::AdoptedPid, StopOutcome::Stopped)
             }
             StopTarget::OutOfReach => (StopKill::Nothing, StopOutcome::NotRunning),
+            StopTarget::Unidentified(reason) => {
+                return Err(lifecycle::unidentified_server_message(config.port, &reason).into());
+            }
             StopTarget::NoServer | StopTarget::OnSharedPort(_) => (StopKill::NoServer, StopOutcome::NotRunning),
         };
         let port_still_open = self.host.port_is_open(&config.host, config.port);
@@ -794,7 +819,7 @@ fn shared_port(registry: &InstanceRegistry, id: Uuid) -> Option<SharedPort> {
 }
 
 fn only_neighbour_recognising(subject: &Subject, port: u16, listener: &Listener) -> Option<String> {
-    let recognises = |driver: &dyn ServerDriver| lifecycle::recognised_pid(driver, Some(listener)).is_some();
+    let recognises = |driver: &dyn ServerDriver| driver.recognises_process(&listener.command_line);
     if recognises(&*subject.driver) {
         return None;
     }

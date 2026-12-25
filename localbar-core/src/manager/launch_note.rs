@@ -39,9 +39,12 @@ impl LaunchNote {
         if host.alive(self.pid) {
             return Ok(NotedProcess::Exited);
         }
-        let recognised = |pid: &u32| host.args(*pid).is_some_and(|args| driver.recognises_process(&args));
-        let server = host.group_members(self.pid)?.into_iter().find(recognised);
-        Ok(server.map_or(NotedProcess::Exited, |pid| NotedProcess::Live { pid }))
+        for pid in host.group_members(self.pid)? {
+            if host.args(pid)?.is_some_and(|args| driver.recognises_process(&args)) {
+                return Ok(NotedProcess::Live { pid });
+            }
+        }
+        Ok(NotedProcess::Exited)
     }
 }
 

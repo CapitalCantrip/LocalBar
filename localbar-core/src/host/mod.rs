@@ -35,8 +35,8 @@ impl SpawnError {
 pub trait ProcessHost: Send + Sync {
     fn spawn_detached(&self, spec: &SpawnSpec) -> Result<u32, SpawnError>;
     fn alive(&self, pid: u32) -> bool;
-    fn args(&self, pid: u32) -> Option<String>;
-    fn listener_on(&self, port: u16) -> Option<u32>;
+    fn args(&self, pid: u32) -> Result<Option<String>, String>;
+    fn listeners_on(&self, port: u16) -> Result<Vec<u32>, String>;
     fn port_is_open(&self, host: &str, port: u16) -> bool;
     fn stop(&self, pid: u32, grace: Duration) -> Result<(), String>;
     fn stop_group(&self, group: u32, grace: Duration) -> Result<(), String>;

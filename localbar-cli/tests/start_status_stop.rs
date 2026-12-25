@@ -32,6 +32,7 @@ struct Bench {
     config: ServerInstanceConfig,
     loading_ms: &'static str,
     shell: PathBuf,
+    path: Option<String>,
 }
 
 impl Drop for Bench {
@@ -95,7 +96,7 @@ impl Bench {
         let server = build_fake_server(folder.path());
         let mut config = ServerInstanceConfig::new("Fake", ServerType::MlxLm, free_port(), server.to_str().unwrap());
         config.selected_model_key = Some("fake-model".into());
-        let bench = Self { folder, config, loading_ms, shell: SHELL_WITHOUT_A_PATH.into() };
+        let bench = Self { folder, config, loading_ms, shell: SHELL_WITHOUT_A_PATH.into(), path: None };
         bench.save(std::slice::from_ref(&bench.config));
         bench
     }
@@ -130,7 +131,7 @@ impl Bench {
         }
         let port = self.config.port;
         let server = Command::new(program).args(["--port", &port.to_string()]).stdout(Stdio::null()).spawn().unwrap();
-        assert!(eventually(|| OsProcessHost.listener_on(port) == Some(server.id())));
+        assert!(eventually(|| OsProcessHost.listeners_on(port) == Ok(vec![server.id()])));
         server
     }
 
@@ -154,11 +155,25 @@ impl Bench {
         self.use_shell("waiting-shell", &script);
     }
 
+    fn write_script(&self, file_name: &str, script: &str) -> PathBuf {
+        let path = self.folder.path().join(file_name);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
     fn use_shell(&mut self, file_name: &str, script: &str) {
-        let shell = self.folder.path().join(file_name);
-        std::fs::write(&shell, script).unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
-        self.shell = shell;
+        self.shell = self.write_script(file_name, script);
+    }
+
+    fn break_the_listener_lookup(&mut self) {
+        self.write_script("lsof", "#!/bin/sh\necho 'lsof: broken for this test' >&2\nexit 1\n");
+        let path = std::env::var("PATH").unwrap();
+        self.path = Some(format!("{}:{path}", self.folder.path().display()));
+    }
+
+    fn server_pid(&self) -> u32 {
+        OsProcessHost.listeners_on(self.config.port).unwrap()[0]
     }
 
     fn use_slow_shell_that_adds(&mut self, extra_folder: &Path) {
@@ -182,6 +197,7 @@ impl Bench {
             .env("FAKE_SERVER_LOADING_MS", self.loading_ms)
             .env("FAKE_SERVER_LAUNCHES", self.launch_record())
             .env("SHELL", &self.shell)
+            .envs(self.path.as_ref().map(|path| ("PATH", path)))
             .arg("--data-dir")
             .arg(self.folder.path())
             .args(args)
@@ -267,9 +283,9 @@ fn a_server_is_started_seen_and_stopped_by_separate_commands() {
 
     bench.succeeds(&["start", "Fake"]);
     let status = bench.status_until("Running");
-    let pid = OsProcessHost.listener_on(bench.config.port).unwrap();
+    let pid = bench.server_pid();
     assert!(status.contains(&pid.to_string()), "{status}");
-    assert!(MLXLMDriver::default().recognises_process(&OsProcessHost.args(pid).unwrap()));
+    assert!(MLXLMDriver::default().recognises_process(&OsProcessHost.args(pid).unwrap().unwrap()));
     let log = std::fs::read_to_string(log_file(bench.folder.path(), bench.config.id)).unwrap();
     assert!(log.contains("fake mlx server listening"), "{log}");
     assert!(bench.succeeds(&["start", "Fake"]).contains("already running"));
@@ -333,6 +349,41 @@ fn a_server_localbar_does_not_recognise_is_left_running_and_the_stop_fails() {
 }
 
 #[test]
+fn the_server_on_a_port_is_found_when_the_path_lacks_the_folder_of_the_listener_lookup() {
+    let mut bench = Bench::new();
+    bench.path = Some("/usr/bin:/bin".into());
+    bench.succeeds(&["start", "Fake"]);
+    let status = bench.status_until("Running");
+    assert!(status.contains(&bench.server_pid().to_string()), "{status}");
+    assert!(bench.succeeds(&["start", "Fake"]).contains("already running"));
+    bench.succeeds(&["stop", "Fake"]);
+    let mut by_hand = bench.run_server_by_hand(RECOGNISED);
+    assert_eq!(bench.succeeds(&["stop", "Fake"]), "Stopped \"Fake\".\n");
+    assert!(eventually(|| by_hand.try_wait().unwrap().is_some()));
+}
+
+#[test]
+fn a_started_server_is_running_and_can_be_stopped_when_the_listener_lookup_fails() {
+    let mut bench = Bench::new();
+    bench.break_the_listener_lookup();
+    bench.succeeds(&["start", "Fake"]);
+    bench.status_until("Running");
+    assert!(bench.succeeds(&["start", "Fake"]).contains("already running"));
+    assert_eq!(bench.succeeds(&["stop", "Fake"]), "Stopped \"Fake\".\n");
+    assert!(processes_naming(bench.folder.path()).is_empty());
+}
+
+#[test]
+fn a_server_run_by_hand_is_left_running_and_the_stop_says_the_listener_lookup_failed() {
+    let mut bench = Bench::new();
+    let mut server = bench.run_server_by_hand(RECOGNISED);
+    bench.break_the_listener_lookup();
+    let message = bench.fails(&["stop", "Fake"]);
+    assert!(message.contains("couldn't find out which process") && message.contains("broken for this test"), "{message}");
+    assert!(server.try_wait().unwrap().is_none());
+}
+
+#[test]
 fn an_unrelated_process_that_does_not_answer_is_not_the_instances_server() {
     let bench = Bench::new();
     let _never_answers = TcpListener::bind(("127.0.0.1", bench.config.port)).unwrap();
@@ -345,7 +396,7 @@ fn a_crashed_servers_note_is_cleared_by_stop() {
     let bench = Bench::new();
     bench.succeeds(&["start", "Fake"]);
     bench.status_until("Running");
-    let pid = OsProcessHost.listener_on(bench.config.port).unwrap();
+    let pid = bench.server_pid();
     OsProcessHost.stop(pid, Duration::ZERO).unwrap();
     assert!(bench.succeeds(&["status"]).contains("exited unexpectedly"));
     assert!(bench.succeeds(&["stop", "Fake"]).contains("Nothing to stop"));
@@ -483,7 +534,7 @@ fn a_start_launches_nothing_if_its_instance_was_removed_or_moved_while_it_waited
         let expected = if removed { "has been removed from LocalBar" } else { "Try again" };
         assert!(text(&output.stderr).contains(expected), "{output:?}");
         assert_eq!(bench.launches(), 0);
-        assert!(OsProcessHost.listener_on(bench.config.port).is_none());
+        assert!(OsProcessHost.listeners_on(bench.config.port) == Ok(vec![]));
     }
 }
 

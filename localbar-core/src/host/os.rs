@@ -31,12 +31,12 @@ impl ProcessHost for OsProcessHost {
         platform::alive(pid)
     }
 
-    fn args(&self, pid: u32) -> Option<String> {
+    fn args(&self, pid: u32) -> Result<Option<String>, String> {
         platform::args(pid)
     }
 
-    fn listener_on(&self, port: u16) -> Option<u32> {
-        platform::listener_on(port)
+    fn listeners_on(&self, port: u16) -> Result<Vec<u32>, String> {
+        platform::listeners_on(port)
     }
 
     fn port_is_open(&self, host: &str, port: u16) -> bool {
@@ -80,7 +80,7 @@ mod platform {
     #[cfg(target_os = "macos")]
     use super::macos as kernel;
     use super::{ProcessState, SpawnError, SpawnSpec};
-    use crate::executable::PATH_ENV_VAR;
+    use crate::executable::{self, PATH_ENV_VAR};
     use crate::host::exec_path;
 
     const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -88,6 +88,7 @@ mod platform {
     const LONGEST_GRACE: Duration = Duration::from_secs(60);
     const INIT_PID: libc::pid_t = 1;
     const ANY_EXECUTE_PERMISSION_BITS: u32 = 0o111;
+    const SYSTEM_TOOL_FOLDERS: [&str; 4] = ["/usr/sbin", "/usr/bin", "/sbin", "/bin"];
 
     #[cfg(not(target_os = "macos"))]
     mod kernel {
@@ -229,23 +230,37 @@ mod platform {
         kernel::boot_id()
     }
 
-    fn command_output(program: &str, args: &[&str]) -> Option<String> {
-        let output = Command::new(program).args(args).output().ok()?;
-        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        (!text.is_empty()).then_some(text)
+    fn tool_folders(path: Option<&str>) -> Vec<String> {
+        let system = SYSTEM_TOOL_FOLDERS.map(str::to_string);
+        executable::merge_search_path(None, &executable::split_path(path.unwrap_or_default()), &system)
     }
 
-    pub fn args(pid: u32) -> Option<String> {
-        command_output("ps", &["-ww", "-o", "args=", "-p", &pid.to_string()])
+    fn tool_output(folders: &[String], tool: &str, args: &[&str]) -> Result<Option<String>, String> {
+        let program = executable::resolve_executable(tool, folders, is_executable_file).map_err(|e| e.message())?;
+        let output =
+            Command::new(program).args(args).output().map_err(|e| format!("couldn't run `{tool}`: {e}"))?;
+        let [found, complaint] =
+            [&output.stdout, &output.stderr].map(|bytes| String::from_utf8_lossy(bytes).trim().to_string());
+        if !found.is_empty() {
+            return Ok(Some(found));
+        }
+        if complaint.is_empty() && output.status.code().is_some() {
+            return Ok(None);
+        }
+        Err(format!("`{tool}` failed ({}): {complaint}", output.status))
     }
 
-    pub fn listener_on(port: u16) -> Option<u32> {
-        command_output("lsof", &["-nP", "-t", &format!("-iTCP:{port}"), "-sTCP:LISTEN"])?
-            .lines()
-            .next()?
-            .trim()
-            .parse()
-            .ok()
+    fn system_tool_output(tool: &str, args: &[&str]) -> Result<Option<String>, String> {
+        tool_output(&tool_folders(std::env::var(PATH_ENV_VAR).ok().as_deref()), tool, args)
+    }
+
+    pub fn args(pid: u32) -> Result<Option<String>, String> {
+        system_tool_output("ps", &["-ww", "-o", "args=", "-p", &pid.to_string()])
+    }
+
+    pub fn listeners_on(port: u16) -> Result<Vec<u32>, String> {
+        let found = system_tool_output("lsof", &["-nP", "-t", &format!("-iTCP:{port}"), "-sTCP:LISTEN"])?;
+        Ok(found.unwrap_or_default().lines().filter_map(|line| line.trim().parse().ok()).collect())
     }
 
     pub fn stop(pid: u32, grace: Duration) -> Result<(), String> {
@@ -358,6 +373,33 @@ mod platform {
             assert!(!reused(ProcessState::Hidden, ProcessState::Hidden));
         }
 
+        fn folder_with(tool: &str, script: &str) -> tempfile::TempDir {
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join(tool);
+            std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            folder
+        }
+
+        #[test]
+        fn a_system_tool_is_looked_for_in_the_system_folders_whatever_the_path_is() {
+            assert_eq!(tool_folders(Some("/usr/bin:/custom")), ["/usr/bin", "/custom", "/usr/sbin", "/sbin", "/bin"]);
+            assert_eq!(tool_folders(None), SYSTEM_TOOL_FOLDERS);
+        }
+
+        #[test]
+        fn a_tool_that_finds_nothing_differs_from_one_that_is_missing_or_fails() {
+            let run = |script: &str, wanted: &str| {
+                let folder = folder_with("lookup", script);
+                tool_output(&[folder.path().display().to_string()], wanted, &[])
+            };
+            assert_eq!(run("echo 42", "lookup"), Ok(Some("42".into())));
+            assert_eq!(run("exit 1", "lookup"), Ok(None));
+            assert!(run("exit 1", "missing").unwrap_err().contains("Couldn't find `missing`"));
+            assert!(run("echo not allowed >&2; exit 1", "lookup").unwrap_err().contains("not allowed"));
+            assert!(run("kill -9 $$", "lookup").unwrap_err().contains("`lookup` failed"));
+        }
+
         fn survives(newcomer: &mut Child) -> bool {
             std::thread::sleep(TIME_FOR_A_SIGNAL_TO_LAND);
             let still_running = newcomer.try_wait().unwrap().is_none();
@@ -416,12 +458,12 @@ mod platform {
         false
     }
 
-    pub fn args(_pid: u32) -> Option<String> {
-        None
+    pub fn args(_pid: u32) -> Result<Option<String>, String> {
+        Err(UNSUPPORTED.to_string())
     }
 
-    pub fn listener_on(_port: u16) -> Option<u32> {
-        None
+    pub fn listeners_on(_port: u16) -> Result<Vec<u32>, String> {
+        Err(UNSUPPORTED.to_string())
     }
 
     pub fn stop(_pid: u32, _grace: Duration) -> Result<(), String> {

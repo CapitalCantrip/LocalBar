@@ -237,6 +237,8 @@ struct FakeProcesses {
     started_since_boot: u32,
     boots: u32,
     next_spawn_error: Option<SpawnError>,
+    listener_lookup_failure: Option<String>,
+    args_failure: Option<String>,
     unstoppable: bool,
 }
 
@@ -303,6 +305,18 @@ impl FakeProcessHost {
 
     pub fn fail_next_spawn(&self, error: SpawnError) {
         self.processes.lock().unwrap().next_spawn_error = Some(error);
+    }
+
+    pub fn fail_listener_lookups(&self, reason: &str) {
+        self.processes.lock().unwrap().listener_lookup_failure = Some(reason.to_string());
+    }
+
+    pub fn mend_listener_lookups(&self) {
+        self.processes.lock().unwrap().listener_lookup_failure = None;
+    }
+
+    pub fn fail_args_lookups(&self, reason: &str) {
+        self.processes.lock().unwrap().args_failure = Some(reason.to_string());
     }
 
     pub fn during_next_spawn(&self, action: impl FnOnce() + Send + 'static) {
@@ -393,13 +407,17 @@ impl ProcessHost for FakeProcessHost {
         self.probed().running.contains_key(&pid)
     }
 
-    fn args(&self, pid: u32) -> Option<String> {
-        self.probed().running.get(&pid).map(|p| p.command_line.clone())
+    fn args(&self, pid: u32) -> Result<Option<String>, String> {
+        let processes = self.probed();
+        processes.args_failure.clone().map_or(Ok(()), Err)?;
+        Ok(processes.running.get(&pid).map(|p| p.command_line.clone()))
     }
 
-    fn listener_on(&self, port: u16) -> Option<u32> {
+    fn listeners_on(&self, port: u16) -> Result<Vec<u32>, String> {
         interrupt(&self.during_listener_lookup);
-        self.probed().listeners.get(&port).copied()
+        let processes = self.probed();
+        processes.listener_lookup_failure.clone().map_or(Ok(()), Err)?;
+        Ok(processes.listeners.get(&port).copied().into_iter().collect())
     }
 
     fn port_is_open(&self, host: &str, port: u16) -> bool {

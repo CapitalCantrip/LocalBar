@@ -1,5 +1,6 @@
 mod endpoint;
 mod launch_notes;
+mod lookup_failure;
 mod refresh;
 mod removal;
 mod saved_changes;
