@@ -32,7 +32,7 @@ Two things the port cannot show are covered by a record of what this process spa
 - **A server that is still loading.** Before it binds its port, nothing listens, yet the process is alive. The record (the PID, which is also the process group id) serves the start poll, and Stop and quit while Starting or SwitchingModel, since a restart switch has the same gap. After a restart the record is gone and a server still loading is not seen until it listens.
 - **A server's children.** The record lets Stop signal the whole process group for a server this process spawned, which cleans up helpers such as `ollama runner`. For a server found only by its port, Stop signals that one process.
 
-The host reaps the children it spawned, so an exited server is not left as a zombie that still answers `kill(pid, 0)`. A server's record entry goes once its process has been reaped and nothing is left in its group, because a launcher such as `uvx` can exit before the server it started; so a PID the system has reused is never signalled from the record.
+The host reaps the children it spawned, so an exited server is not left as a zombie that still answers `kill(pid, 0)`. The record entry is removed once the process has been reaped and its group is empty, so a PID the system has reused is never signalled from the record. The group counts because a launcher such as `uvx` can exit before the server it started.
 
 ### One stop path
 
