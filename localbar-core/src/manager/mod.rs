@@ -259,9 +259,13 @@ impl InstanceManager {
     }
 
     fn live_server(&self, subject: &Subject) -> Result<Option<NotedServer>, String> {
+        Ok(self.live_note(subject)?.map(|(note, pid)| self.look_at(subject, note, pid)))
+    }
+
+    fn live_note<'a>(&self, subject: &'a Subject) -> Result<Option<(&'a LaunchNote, u32)>, String> {
         let Some(note) = &subject.note else { return Ok(None) };
         match note.check(&*self.host, &*subject.driver)? {
-            NotedProcess::Live { pid } => Ok(Some(self.look_at(subject, note, pid))),
+            NotedProcess::Live { pid } => Ok(Some((note, pid))),
             NotedProcess::Exited | NotedProcess::BeforeReboot => Ok(None),
         }
     }
@@ -423,7 +427,7 @@ impl InstanceManager {
     }
 
     fn stop_target(&self, subject: &Subject, held: &HeldPorts) -> Result<StopTarget, String> {
-        if let (Some(note), Some(_)) = (&subject.note, self.live_server(subject)?) {
+        if let Some((note, _)) = self.live_note(subject)? {
             return Ok(StopTarget::NotedGroup(note.pid));
         }
         self.notes.delete(subject.config.id, held)?;
