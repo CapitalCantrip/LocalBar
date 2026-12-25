@@ -2,6 +2,7 @@
 
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -193,7 +194,17 @@ impl Bench {
     }
 
     fn begin(&self, args: &[&str]) -> Child {
-        Command::new(env!("CARGO_BIN_EXE_localbar"))
+        self.begin_through(Command::new(env!("CARGO_BIN_EXE_localbar")), args)
+    }
+
+    fn begin_ignoring_hangups(&self, args: &[&str]) -> Child {
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", "trap '' HUP; exec \"$0\" \"$@\"", env!("CARGO_BIN_EXE_localbar")]);
+        self.begin_through(shell, args)
+    }
+
+    fn begin_through(&self, mut command: Command, args: &[&str]) -> Child {
+        command
             .env("FAKE_SERVER_LOADING_MS", self.loading_ms)
             .env("FAKE_SERVER_LAUNCHES", self.launch_record())
             .env("SHELL", &self.shell)
@@ -559,6 +570,38 @@ fn start_waits_for_a_slow_login_shell_before_looking_for_the_executable() {
     bench.use_slow_shell_that_adds(&tools);
     bench.succeeds(&["start", "Fake"]);
     bench.status_until("Running");
+}
+
+#[test]
+fn an_interrupted_start_ends_at_once_and_takes_a_hanging_login_shell_and_its_helper_with_it() {
+    for (name, number) in [("INT", 2), ("TERM", 15), ("HUP", 1)] {
+        let mut bench = Bench::new();
+        let pids = bench.folder.path().join("shell-pids");
+        let helper = bench.write_script("shell-helper", "#!/bin/sh\nwhile :; do sleep 1; done\n");
+        let (helper, listed) = (helper.display(), pids.display());
+        let script = format!("#!/bin/sh\n'{helper}' &\necho $$ $! > '{listed}.new'\nmv '{listed}.new' '{listed}'\nwait\n");
+        bench.use_shell("hanging-shell", &script);
+        let mut start = bench.begin(&["start", "Fake"]);
+        assert!(eventually(|| pids.exists()));
+        let shell: Vec<u32> =
+            std::fs::read_to_string(&pids).unwrap().split_whitespace().map(|pid| pid.parse().unwrap()).collect();
+        assert!(Command::new("kill").args([format!("-{name}"), start.id().to_string()]).status().unwrap().success());
+        assert_eq!(start.wait().unwrap().signal(), Some(number), "{name}");
+        assert!(eventually(|| shell.iter().all(|pid| !OsProcessHost.alive(*pid))), "{name} left {shell:?} running");
+        assert_eq!(bench.launches(), 0);
+    }
+}
+
+#[test]
+fn a_start_told_to_ignore_hangups_carries_on_through_one() {
+    let mut bench = Bench::new();
+    bench.use_shell_that_waits_to_be_released();
+    let start = bench.begin_ignoring_hangups(&["start", "Fake"]);
+    assert!(eventually(|| bench.folder.path().join(SHELL_STARTED).exists()));
+    assert!(Command::new("kill").args(["-HUP", &start.id().to_string()]).status().unwrap().success());
+    std::fs::write(bench.folder.path().join(SHELL_RELEASED), "").unwrap();
+    let output = start.wait_with_output().unwrap();
+    assert!(output.status.success() && text(&output.stdout).contains("Launched"), "{output:?}");
 }
 
 #[test]

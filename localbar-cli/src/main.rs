@@ -106,6 +106,7 @@ fn find(manager: &InstanceManager, wanted: &str) -> Result<InstanceSnapshot, Str
 fn start(manager: &InstanceManager, wanted: &str) -> Result<String, String> {
     let instance = find(manager, wanted)?;
     let name = &instance.name;
+    exec_path::end_shell_when_interrupted();
     exec_path::wait_for_shell_path();
     Ok(match manager.start(instance.id)? {
         StartOutcome::Launched { pid, log_file } => {

@@ -9,7 +9,9 @@ use super::{ProcessHost, SpawnError, SpawnSpec};
 use crate::net;
 
 pub use platform::is_executable_file;
-pub(super) use platform::{end_session, start_new_session};
+pub(super) use platform::{
+    end_session, end_temporary_session_when_interrupted, forget_temporary_session, spawn_temporary_session,
+};
 
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +77,7 @@ mod platform {
     use std::os::unix::process::CommandExt;
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicI32, Ordering};
     use std::time::{Duration, Instant};
 
     #[cfg(target_os = "macos")]
@@ -87,8 +90,12 @@ mod platform {
     const KILL_WAIT: Duration = Duration::from_secs(2);
     const LONGEST_GRACE: Duration = Duration::from_secs(60);
     const INIT_PID: libc::pid_t = 1;
+    const NO_SESSION: libc::pid_t = 0;
+    const INTERRUPTIONS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
     const ANY_EXECUTE_PERMISSION_BITS: u32 = 0o111;
     const SYSTEM_TOOL_FOLDERS: [&str; 4] = ["/usr/sbin", "/usr/bin", "/sbin", "/bin"];
+
+    static TEMPORARY_SESSION: AtomicI32 = AtomicI32::new(NO_SESSION);
 
     #[cfg(not(target_os = "macos"))]
     mod kernel {
@@ -144,7 +151,7 @@ mod platform {
         command.spawn().map(|child| child.id()).map_err(|e| SpawnError::Failed(format!("spawn failed: {e}")))
     }
 
-    pub fn start_new_session(command: &mut Command) {
+    fn start_new_session(command: &mut Command) {
         // SAFETY: the closure runs in the forked child before exec and calls only setsid(2), which is async-signal-safe.
         unsafe {
             command.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
@@ -154,6 +161,41 @@ mod platform {
     pub fn end_session(leader: &mut Child) {
         let _ = stop_group(leader.id(), Duration::ZERO);
         let _ = leader.wait();
+    }
+
+    pub fn spawn_temporary_session(command: &mut Command) -> std::io::Result<Child> {
+        start_new_session(command);
+        let leader = command.spawn()?;
+        TEMPORARY_SESSION.store(signalable(leader.id()).unwrap_or(NO_SESSION), Ordering::SeqCst);
+        Ok(leader)
+    }
+
+    pub fn forget_temporary_session() {
+        TEMPORARY_SESSION.store(NO_SESSION, Ordering::SeqCst);
+    }
+
+    pub fn end_temporary_session_when_interrupted() {
+        let handler = end_temporary_session_and_die as extern "C" fn(libc::c_int);
+        for signal in INTERRUPTIONS {
+            // SAFETY: the handler makes only async-signal-safe calls, and a signal that was ignored is ignored again.
+            unsafe {
+                if libc::signal(signal, handler as libc::sighandler_t) == libc::SIG_IGN {
+                    libc::signal(signal, libc::SIG_IGN);
+                }
+            }
+        }
+    }
+
+    extern "C" fn end_temporary_session_and_die(signal: libc::c_int) {
+        let session = TEMPORARY_SESSION.load(Ordering::SeqCst);
+        // SAFETY: kill(2), signal(2) and raise(3) are async-signal-safe, and signalable() has excluded init and "everything".
+        unsafe {
+            if session != NO_SESSION {
+                libc::kill(-session, libc::SIGKILL);
+            }
+            libc::signal(signal, libc::SIG_DFL);
+            libc::raise(signal);
+        }
     }
 
     pub fn is_executable_file(path: &Path) -> bool {
@@ -490,12 +532,18 @@ mod platform {
         Err(UNSUPPORTED.to_string())
     }
 
-    pub fn start_new_session(_command: &mut Command) {}
-
     pub fn end_session(leader: &mut Child) {
         let _ = leader.kill();
         let _ = leader.wait();
     }
+
+    pub fn spawn_temporary_session(command: &mut Command) -> std::io::Result<Child> {
+        command.spawn()
+    }
+
+    pub fn forget_temporary_session() {}
+
+    pub fn end_temporary_session_when_interrupted() {}
 
     pub fn is_executable_file(path: &Path) -> bool {
         path.is_file()
