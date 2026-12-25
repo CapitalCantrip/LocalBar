@@ -66,6 +66,7 @@ pub fn start(
 ) -> (Option<LaunchPlan>, Vec<LifecycleEvent>) {
     let Some(config) = reg.get_config(id).cloned() else { return (None, vec![]) };
     let Some(mut events) = begin_start(reg, id) else { return (None, vec![]) };
+    reg.record_start_time(id);
     let health = driver.health_check(&config);
     let port_open = health == HealthStatus::Healthy || port_is_open(&config.host, config.port);
     let (plan, rest) = finish_start(reg, id, driver, &StartProbe { health, port_open, listener });
@@ -78,7 +79,6 @@ pub fn begin_start(reg: &mut InstanceRegistry, id: Uuid) -> Option<Vec<Lifecycle
     if !start_should_proceed(reg, id, &config) {
         return None;
     }
-    reg.record_start_time(id);
     Some(phase_events(reg, id, InstancePhase::Starting))
 }
 
@@ -388,6 +388,7 @@ pub fn observe_shared_port(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotedServer {
     pub pid: u32,
+    pub launched_pid: u32,
     pub healthy: bool,
     pub since_launch: Duration,
 }
@@ -403,8 +404,8 @@ pub fn observe_noted_server(
     let still_starting = target == InstancePhase::Starting;
     reg.set_adopted_pid(id, server.pid);
     let mut events = settle(reg, id, target);
-    let launched_here = !still_starting && reg.consume_start_time(id).is_some();
-    if server.healthy && was_starting && launched_here {
+    let loaded_here = !still_starting && reg.finish_loading(id, server.launched_pid);
+    if server.healthy && was_starting && loaded_here {
         events.extend(persist_startup_metrics(reg, id, driver, server.since_launch));
     }
     events
@@ -483,6 +484,7 @@ pub fn finish_stop<T>(reg: &mut InstanceRegistry, id: Uuid, result: &Result<T, S
     match result {
         Ok(_) => {
             reg.clear_adopted_pid(id);
+            reg.forget_launch(id);
             phase_events(reg, id, InstancePhase::Stopped)
         }
         Err(message) => error_events(reg, id, InstanceErrorKind::StopFailed, message),
@@ -490,7 +492,6 @@ pub fn finish_stop<T>(reg: &mut InstanceRegistry, id: Uuid, result: &Result<T, S
 }
 
 pub fn fail_start(reg: &mut InstanceRegistry, id: Uuid, kind: InstanceErrorKind, message: &str) -> Vec<LifecycleEvent> {
-    reg.consume_start_time(id);
     error_events(reg, id, kind, message)
 }
 
@@ -599,7 +600,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        adopt, adopt_health_warning, effective_params, adopted_poll_continues, displayed_pid, finish_warm_load, poll_adopted,
+        adopt, adopt_health_warning, effective_params, adopted_poll_continues, displayed_pid, finish_stop, finish_warm_load, poll_adopted,
         poll_once, reconnect_notice, finish_start, start, stop, stop_outcome, switch_model, InstancePid, LifecycleEvent, Listener, PollContext,
         PollOutcome, StartProbe, StopKill, SwitchPlan, STARTUP_TIMEOUT,
     };
@@ -1518,6 +1519,17 @@ mod tests {
     #[test]
     fn displayed_pid_none_when_nothing_known() {
         assert_eq!(displayed_pid(None, None, None), None);
+    }
+
+    #[test]
+    fn a_launch_is_forgotten_once_its_server_is_stopped_and_kept_if_the_stop_failed() {
+        let mut reg = make_registry();
+        let id = reg.add_instance(ollama_config("a"));
+        reg.record_launch(id, 4242);
+        finish_stop(&mut reg, id, &Err::<(), _>("survived SIGKILL".to_string()));
+        assert_eq!(reg.launched_pid(id), Some(4242));
+        finish_stop(&mut reg, id, &Ok(()));
+        assert_eq!(reg.launched_pid(id), None);
     }
 
     #[test]

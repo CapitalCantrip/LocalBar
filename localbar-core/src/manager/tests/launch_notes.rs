@@ -518,3 +518,86 @@ fn stopping_a_noted_server_does_not_first_wait_for_it_to_answer() {
     assert_eq!(b.manager.stop(id), Ok(StopOutcome::Stopped));
     assert!(!*asked.lock().unwrap());
 }
+
+#[test]
+fn a_server_that_answers_goes_quiet_and_answers_again_has_its_loading_time_remembered_once() {
+    let saved = SavedState::new();
+    let (b, id) = one_server_saving_to(&saved);
+    let pid = b.launch(id);
+    b.clock.advance(Duration::from_secs(3));
+    b.become_healthy(pid);
+    b.manager.refresh();
+    *b.health.lock().unwrap() = HealthStatus::Unreachable;
+    b.manager.refresh();
+    assert_eq!(b.phase(id), InstancePhase::Starting);
+    b.become_healthy(pid);
+    b.manager.refresh();
+    assert_eq!((b.phase(id), saved.loading_times()), (InstancePhase::Running, Some(vec![3.0])));
+}
+
+#[test]
+fn a_loading_time_is_remembered_even_if_the_launcher_exited_before_its_server_answered() {
+    let saved = SavedState::new();
+    let (b, id) = one_server_saving_to(&saved);
+    let launcher = b.launch(id);
+    let server = b.host.add_child(launcher, "mlx_lm.server");
+    b.host.exit(launcher);
+    b.manager.refresh();
+    b.clock.advance(Duration::from_secs(3));
+    b.become_healthy(server);
+    b.manager.refresh();
+    assert_eq!(saved.loading_times(), Some(vec![3.0]));
+}
+
+fn loading_times_after_another_process_launches(end_the_first_attempt: fn(&Bench, Uuid)) -> Option<Vec<f64>> {
+    let saved = SavedState::new();
+    let (b, id) = one_server_saving_to(&saved);
+    end_the_first_attempt(&b, id);
+    b.manager.refresh();
+    assert!(matches!(b.another_manager().start(id), Ok(StartOutcome::Launched { .. })));
+    b.manager.refresh();
+    assert_eq!(b.phase(id), InstancePhase::Starting);
+    b.become_healthy(note_of(&b, id).pid);
+    b.manager.refresh();
+    assert_eq!(b.phase(id), InstancePhase::Running);
+    saved.loading_times()
+}
+
+#[test]
+fn a_server_that_crashed_while_loading_does_not_claim_the_loading_time_of_another_process_launch() {
+    let crash = |b: &Bench, id| b.host.exit(b.launch(id));
+    assert_eq!(loading_times_after_another_process_launches(crash), None);
+}
+
+#[test]
+fn a_server_that_is_gone_is_forgotten_so_a_later_launch_with_the_same_pid_is_not_taken_for_it() {
+    let gone_and_pids_start_over = |b: &Bench, id| {
+        b.launch(id);
+        b.host.reboot();
+    };
+    assert_eq!(loading_times_after_another_process_launches(gone_and_pids_start_over), None);
+}
+
+#[test]
+fn a_crashed_server_whose_helper_lives_on_does_not_claim_the_loading_time_of_another_process_launch() {
+    let crash_leaving_a_helper = |b: &Bench, id| {
+        let server = b.launch(id);
+        b.host.add_child(server, "ollama runner");
+        b.host.exit(server);
+        *b.recognises.lock().unwrap() = false;
+    };
+    assert_eq!(loading_times_after_another_process_launches(crash_leaving_a_helper), None);
+}
+
+#[test]
+fn a_start_refused_for_a_port_conflict_does_not_claim_the_loading_time_of_another_process_launch() {
+    let conflict = |b: &Bench, id| {
+        let unrelated = b.host.add_process("python3 -m http.server");
+        b.host.listen(unrelated, PORT);
+        *b.recognises.lock().unwrap() = false;
+        b.manager.start(id).unwrap_err();
+        b.host.exit(unrelated);
+        *b.recognises.lock().unwrap() = true;
+    };
+    assert_eq!(loading_times_after_another_process_launches(conflict), None);
+}

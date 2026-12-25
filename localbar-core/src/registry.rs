@@ -12,6 +12,11 @@ pub struct InstanceRecord {
     pub phase: InstancePhase,
 }
 
+struct Launch {
+    pid: u32,
+    still_loading: bool,
+}
+
 pub struct InstanceRegistry {
     instances: Vec<InstanceRecord>,
     profiles: Vec<NamedProfile>,
@@ -21,6 +26,7 @@ pub struct InstanceRegistry {
     persistence: Box<dyn Persistence>,
     start_times: HashMap<Uuid, Instant>,
     adopted_pids: HashMap<Uuid, u32>,
+    launches: HashMap<Uuid, Launch>,
 }
 
 impl InstanceRegistry {
@@ -34,6 +40,7 @@ impl InstanceRegistry {
             persistence,
             start_times: HashMap::new(),
             adopted_pids: HashMap::new(),
+            launches: HashMap::new(),
         }
     }
 
@@ -48,6 +55,7 @@ impl InstanceRegistry {
             .ok_or_else(|| format!("remove_instance: no instance with id {id}"))?;
         self.instances.remove(pos);
         self.adopted_pids.remove(&id);
+        self.launches.remove(&id);
         Ok(())
     }
 
@@ -212,6 +220,23 @@ impl InstanceRegistry {
 
     pub fn clear_adopted_pid(&mut self, id: Uuid) {
         self.adopted_pids.remove(&id);
+    }
+
+    pub fn record_launch(&mut self, id: Uuid, pid: u32) {
+        self.launches.insert(id, Launch { pid, still_loading: true });
+    }
+
+    pub fn launched_pid(&self, id: Uuid) -> Option<u32> {
+        self.launches.get(&id).map(|launch| launch.pid)
+    }
+
+    pub fn finish_loading(&mut self, id: Uuid, pid: u32) -> bool {
+        let launch = self.launches.get_mut(&id).filter(|launch| launch.pid == pid);
+        launch.is_some_and(|launch| std::mem::take(&mut launch.still_loading))
+    }
+
+    pub fn forget_launch(&mut self, id: Uuid) {
+        self.launches.remove(&id);
     }
 }
 
@@ -381,6 +406,16 @@ mod tests {
         reg.set_adopted_pid(id, 4242);
         reg.remove_instance(id).unwrap();
         assert_eq!(reg.get_adopted_pid(id), None);
+    }
+
+    #[test]
+    fn a_removed_instance_is_no_longer_recorded_as_launched() {
+        let mut reg = make_registry();
+        let id = reg.add_instance(ollama_config("a"));
+        reg.record_launch(id, 4242);
+        assert_eq!(reg.launched_pid(id), Some(4242));
+        reg.remove_instance(id).unwrap();
+        assert_eq!(reg.launched_pid(id), None);
     }
 
     #[test]
