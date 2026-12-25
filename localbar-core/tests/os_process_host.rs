@@ -124,9 +124,9 @@ fn a_missing_executable_is_reported_as_not_found() {
 #[test]
 fn the_listener_on_a_port_is_found_with_its_arguments() {
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let pid = OsProcessHost.listener_on(socket.local_addr().unwrap().port());
-    assert_eq!(pid, Some(std::process::id()));
-    assert!(OsProcessHost.args(std::process::id()).unwrap().contains("os_process_host"));
+    let pids = OsProcessHost.listeners_on(socket.local_addr().unwrap().port());
+    assert_eq!(pids, Ok(vec![std::process::id()]));
+    assert!(OsProcessHost.args(std::process::id()).unwrap().unwrap().contains("os_process_host"));
 }
 
 #[test]

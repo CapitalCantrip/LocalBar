@@ -433,6 +433,49 @@ fn a_server_is_found_and_stopped_by_its_notes_port_after_the_instances_port_chan
     assert!(!b.note_file(id).exists());
 }
 
+fn ports_shown_in(manager: &InstanceManager, id: Uuid) -> (u16, Option<u16>) {
+    let shown = manager.snapshot().into_iter().find(|s| s.id == id).unwrap();
+    (shown.port, shown.server_port)
+}
+
+#[test]
+fn a_noted_servers_own_port_is_shown_after_the_instances_port_changed_until_the_server_is_gone() {
+    let (b, id) = one_server();
+    let pid = b.launch(id);
+    assert_eq!(ports_shown_in(&b.manager, id), (PORT, Some(PORT)));
+    let moved = moved_to(OTHER_PORT, &b);
+    for loaded in [false, true] {
+        if loaded {
+            b.become_healthy(pid);
+        }
+        moved.refresh();
+        assert_eq!(ports_shown_in(&moved, id), (OTHER_PORT, Some(PORT)));
+    }
+    let joined = moved_to(OTHER_PORT, &b);
+    joined.start(id).unwrap();
+    assert_eq!(ports_shown_in(&joined, id), (OTHER_PORT, Some(PORT)));
+    joined.stop(id).unwrap();
+    assert_eq!(ports_shown_in(&joined, id), (OTHER_PORT, None));
+    moved.refresh();
+    assert_eq!(ports_shown_in(&moved, id), (OTHER_PORT, None));
+}
+
+#[test]
+fn a_noted_server_in_error_is_shown_on_its_own_port_and_a_crashed_one_is_not() {
+    let (b, id) = one_server();
+    let pid = b.launch(id);
+    let moved = moved_to(OTHER_PORT, &b);
+    let stranger = b.host.add_process(UNRELATED_PROCESS);
+    b.host.listen(stranger, PORT);
+    moved.refresh();
+    assert!(matches!(phase_in(&moved, id), InstancePhase::Error(_)));
+    assert_eq!(ports_shown_in(&moved, id), (OTHER_PORT, Some(PORT)));
+    b.host.exit(pid);
+    moved.refresh();
+    assert!(matches!(phase_in(&moved, id), InstancePhase::Error(_)));
+    assert_eq!(ports_shown_in(&moved, id), (OTHER_PORT, None));
+}
+
 #[test]
 fn replacing_a_note_that_names_an_old_port_waits_for_both_ports() {
     for held_port in [PORT, OTHER_PORT] {

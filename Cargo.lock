@@ -1888,6 +1888,7 @@ name = "localbar-cli"
 version = "0.3.4"
 dependencies = [
  "clap",
+ "libc",
  "localbar-core",
  "tempfile",
  "uuid",

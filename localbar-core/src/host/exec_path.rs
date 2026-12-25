@@ -21,6 +21,10 @@ pub fn start_shell_path_read() {
     std::thread::spawn(wait_for_shell_path);
 }
 
+pub fn end_shell_when_interrupted() {
+    os::end_temporary_session_when_interrupted();
+}
+
 pub fn wait_for_shell_path() {
     SHELL_PATH.get_or_init(read_login_shell_path);
 }
@@ -40,8 +44,7 @@ pub fn run_shell_for_path(shell: &str, args: &[&str], flavor: ShellFlavor, timeo
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    os::start_new_session(&mut command);
-    let mut child = command.spawn().ok()?;
+    let mut child = os::spawn_temporary_session(&mut command).ok()?;
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -50,13 +53,20 @@ pub fn run_shell_for_path(shell: &str, args: &[&str], flavor: ShellFlavor, timeo
         let _ = tx.send(buf);
     });
     let deadline = Instant::now() + timeout;
-    let exited = wait_until(&mut child, deadline);
-    if !exited {
-        os::end_session(&mut child);
+    if !exits_by(deadline, &mut child) {
         return None;
     }
     let buf = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()?;
     executable::parse_marked_path(&String::from_utf8_lossy(&buf), flavor)
+}
+
+fn exits_by(deadline: Instant, child: &mut std::process::Child) -> bool {
+    let exited = wait_until(child, deadline);
+    if !exited {
+        os::end_session(child);
+    }
+    os::forget_temporary_session();
+    exited
 }
 
 fn wait_until(child: &mut std::process::Child, deadline: Instant) -> bool {

@@ -17,3 +17,6 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = { workspace = true }

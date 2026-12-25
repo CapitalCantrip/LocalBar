@@ -23,7 +23,7 @@ fn row(instance: &InstanceSnapshot) -> Row {
     [
         instance.name.clone(),
         type_name(instance.server_type).to_string(),
-        instance.port.to_string(),
+        instance.server_port.unwrap_or(instance.port).to_string(),
         phase_name(&instance.phase).to_string(),
         instance.pid.map_or(NO_PID.to_string(), |pid| pid.to_string()),
     ]
@@ -74,6 +74,7 @@ mod tests {
             server_type: ServerType::MlxLm,
             host: "127.0.0.1".into(),
             port: 8080,
+            server_port: None,
             phase,
             pid,
         }
@@ -91,6 +92,12 @@ mod tests {
              Work       mlx-lm  8080  Running  42\n\
              Long name  mlx-lm  8080  Stopped  -"
         );
+    }
+
+    #[test]
+    fn a_server_on_another_port_than_its_instances_saved_one_is_shown_where_it_is() {
+        let moved = InstanceSnapshot { server_port: Some(9000), ..snapshot("Work", InstancePhase::Running, Some(42)) };
+        assert_eq!(render(&[moved]), "NAME  TYPE    PORT  PHASE    PID\nWork  mlx-lm  9000  Running  42");
     }
 
     #[test]

@@ -14,7 +14,7 @@ impl Bench {
         assert!(!self.manages(id));
     }
 
-    fn removed_with_server_left(&self, id: Uuid) -> LeftServer {
+    pub(super) fn removed_with_server_left(&self, id: Uuid) -> LeftServer {
         let Ok(Removal::ServerLeftRunning(left)) = self.manager.remove(id) else { panic!("no server reported") };
         assert!(!self.manages(id));
         left
@@ -31,7 +31,7 @@ impl Bench {
         self.falls_silent_during_its_stop_and_then(|| {});
     }
 
-    fn falls_silent_during_its_stop_and_then(&self, after_the_stop: impl FnOnce() + Send + 'static) {
+    pub(super) fn falls_silent_during_its_stop_and_then(&self, after_the_stop: impl FnOnce() + Send + 'static) {
         self.manager.refresh();
         let (health, next_event) = (self.health.clone(), self.during_event.clone());
         self.during_next_event(move || {

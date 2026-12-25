@@ -150,13 +150,16 @@ cargo build --release -p localbar-cli      # the command is target/release/local
 ```bash
 localbar status            # every instance, its port and what it is doing
 localbar start "Work"      # start an instance and leave its server running
-localbar stop "Work"       # stop it, whether a command, the app or you started it
+localbar stop "Work"       # stop its server, even one that the app or you started
 ```
 
 - Give an instance's name or its id. If two share a name, the error lists their ids.
 - `start` returns once the server is launched. `localbar status` shows when it has loaded.
 - A command that fails says why and exits with a non-zero code. Starting a server that is already running, or stopping one that isn't, succeeds and says so.
 - `stop` never touches an External instance's server, or a process that LocalBar neither launched nor recognises.
+- The app doesn't use the same code as the command line yet. Until it does:
+  - A server that the app started can't be seen by the command line while it loads. `status` shows Stopped and `stop` finds nothing to stop, so run `stop` again once `status` shows Running.
+  - If you start a server with `localbar start` and stop it in the app, `status` says the server exited unexpectedly until the next `localbar start` or `localbar stop`.
 - `--data-dir FOLDER` uses another LocalBar data folder. Add and edit instances in the app; the command line only reads them.
 
 ---
