@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{OpenOptions, Permissions};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::update_check::UpdateCheckOutcome;
@@ -102,6 +101,7 @@ impl Persistence for InMemoryPersistence {
 
 pub const STATE_FILE_NAME: &str = "state.json";
 const TEMP_FILE_PREFIX: &str = ".state.json.";
+#[cfg(unix)]
 const NEW_FILE_MODE_BEFORE_UMASK: u32 = 0o666;
 const APP_IDENTIFIER: &str = "com.localbar.app";
 const READ_ONLY_REFUSAL: &str = "saved settings are read-only here; change them in the LocalBar app";
@@ -205,20 +205,41 @@ struct StorageFile {
 }
 
 fn replace_file(path: &Path, contents: &str) -> std::io::Result<()> {
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let target = link_destination(path)?;
     let permissions = permissions_if_writable(&target)?;
     let folder = target.parent().unwrap_or(Path::new("."));
-    let mut temp = tempfile::Builder::new()
-        .prefix(TEMP_FILE_PREFIX)
-        .permissions(Permissions::from_mode(NEW_FILE_MODE_BEFORE_UMASK))
-        .tempfile_in(folder)?;
-    temp.write_all(contents.as_bytes())?;
+    let mut temp = new_temp_file(folder)?;
     if let Some(permissions) = permissions {
         temp.as_file().set_permissions(permissions)?;
     }
+    temp.write_all(contents.as_bytes())?;
     temp.as_file().sync_all()?;
     temp.persist(&target)?;
     Ok(())
+}
+
+fn link_destination(path: &Path) -> std::io::Result<PathBuf> {
+    match std::fs::canonicalize(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match std::fs::read_link(path) {
+            Ok(next) => link_destination(&path.parent().unwrap_or(Path::new("")).join(next)),
+            Err(_) => Ok(path.to_path_buf()),
+        },
+        resolved => resolved,
+    }
+}
+
+#[cfg(unix)]
+fn new_temp_file(folder: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .prefix(TEMP_FILE_PREFIX)
+        .permissions(Permissions::from_mode(NEW_FILE_MODE_BEFORE_UMASK))
+        .tempfile_in(folder)
+}
+
+#[cfg(not(unix))]
+fn new_temp_file(folder: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new().prefix(TEMP_FILE_PREFIX).tempfile_in(folder)
 }
 
 fn permissions_if_writable(path: &Path) -> std::io::Result<Option<Permissions>> {
@@ -328,6 +349,7 @@ impl Persistence for FilePersistence {
 #[cfg(test)]
 mod tests {
     use std::io::Read;
+    use std::os::unix::fs::{symlink, PermissionsExt};
 
     use super::*;
     use crate::types::{CanonicalParam, NamedProfile, ParamValue, ParamValues, ServerInstanceConfig, ServerType};
@@ -387,7 +409,9 @@ mod tests {
         let result = p.save_instances(&[]);
         set_mode(dir.path(), 0o755);
 
-        assert!(result.unwrap_err().starts_with("state.json save error"));
+        let error = result.unwrap_err();
+        let temp_path_start = dir.path().join(TEMP_FILE_PREFIX);
+        assert!(error.contains(temp_path_start.to_str().unwrap()), "must fail beside state.json: {error}");
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
@@ -439,12 +463,32 @@ mod tests {
         let elsewhere = tempfile::tempdir().unwrap();
         let (real, _) = saved_state(elsewhere.path());
         let link = dir.path().join(STATE_FILE_NAME);
-        std::os::unix::fs::symlink(&real, &link).unwrap();
+        symlink(&real, &link).unwrap();
 
         FilePersistence::new(link.clone()).save_instances(&[]).unwrap();
 
         assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         assert!(FilePersistence::new(real).load_instances().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_save_through_a_link_to_a_missing_folder_fails_and_keeps_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join(STATE_FILE_NAME);
+        symlink(dir.path().join("unplugged-drive").join(STATE_FILE_NAME), &link).unwrap();
+        assert!(FilePersistence::new(link.clone()).save_instances(&[]).is_err());
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn a_first_save_through_links_creates_the_file_they_lead_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join(STATE_FILE_NAME);
+        symlink("second-link", &link).unwrap();
+        symlink("real.json", dir.path().join("second-link")).unwrap();
+        FilePersistence::new(link.clone()).save_instances(&[ollama_config()]).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(FilePersistence::new(dir.path().join("real.json")).load_instances().unwrap().len(), 1);
     }
 
     #[test]
