@@ -367,12 +367,19 @@ pub enum ListenerOwner {
     NoInstance,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedPort {
+    pub port: u16,
+    pub message: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Sighting {
     pub note: NoteSeen,
     pub note_changed_elsewhere: bool,
     pub port: PortProbe,
     pub owner: ListenerOwner,
+    pub shared_port: Option<SharedPort>,
 }
 
 pub fn observe(
@@ -385,7 +392,7 @@ pub fn observe(
         accept_new_evidence(reg, id);
     }
     let Some(phase) = reg.get_phase(id).cloned() else { return vec![] };
-    let target = phase_seen(reg, id, driver, seen);
+    let target = phase_seen(driver, seen);
     let healthy = target == InstancePhase::Running && seen.port.health == HealthStatus::Healthy;
     if !refresh_decides(reg, id, &phase, healthy) {
         return vec![];
@@ -414,14 +421,14 @@ fn refresh_decides(reg: &InstanceRegistry, id: Uuid, phase: &InstancePhase, heal
     }
 }
 
-fn phase_seen(reg: &InstanceRegistry, id: Uuid, driver: &dyn ServerDriver, seen: &Sighting) -> InstancePhase {
+fn phase_seen(driver: &dyn ServerDriver, seen: &Sighting) -> InstancePhase {
     match &seen.note {
         NoteSeen::Live(server) => noted_phase(server, seen),
         NoteSeen::Exited { log_file } if nothing_of_its_own_listens(seen) => error_phase(
             InstanceErrorKind::LaunchFailed,
             &format!("the server exited unexpectedly. Log: {}", log_file.display()),
         ),
-        NoteSeen::Exited { .. } | NoteSeen::Nothing => unnoted_phase(reg, id, driver, seen),
+        NoteSeen::Exited { .. } | NoteSeen::Nothing => unnoted_phase(driver, seen),
     }
 }
 
@@ -448,11 +455,11 @@ fn unanswered_phase(since_launch: Duration) -> InstancePhase {
     error_phase(InstanceErrorKind::HealthCheckFailed, &timeout_message("startup"))
 }
 
-fn unnoted_phase(reg: &InstanceRegistry, id: Uuid, driver: &dyn ServerDriver, seen: &Sighting) -> InstancePhase {
+fn unnoted_phase(driver: &dyn ServerDriver, seen: &Sighting) -> InstancePhase {
     if matches!(seen.owner, ListenerOwner::AnotherInstance(_)) || !serves(driver, &seen.port) {
         return InstancePhase::Stopped;
     }
-    shared_port_error(reg, id).unwrap_or(InstancePhase::Running)
+    seen.shared_port.as_ref().map_or(InstancePhase::Running, shared_port_phase)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -461,22 +468,29 @@ pub struct LiveServer {
     pub listening: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EarlierLook {
+    pub was_stopped: bool,
+    pub stop_found_server: bool,
+}
+
 pub fn live_server(
     reg: &InstanceRegistry,
     id: Uuid,
     driver: &dyn ServerDriver,
     seen: &Sighting,
-    was_stopped: bool,
+    earlier: EarlierLook,
 ) -> Option<LiveServer> {
     if let NoteSeen::Live(server) = &seen.note {
         return Some(LiveServer { port: server.port, listening: seen.owner == ListenerOwner::ThisInstance });
     }
-    let alive = if driver.manages_lifecycle() {
-        unnoted_phase(reg, id, driver, seen) != InstancePhase::Stopped
+    let shows_server = if driver.manages_lifecycle() {
+        unnoted_phase(driver, seen) != InstancePhase::Stopped
     } else {
-        seen.port.health != HealthStatus::Unreachable || (seen.port.port_open && !was_stopped)
+        seen.port.health != HealthStatus::Unreachable || (seen.port.port_open && !earlier.was_stopped)
     };
-    alive.then_some(LiveServer { port: reg.get_config(id)?.port, listening: true })
+    let may_be_silent = earlier.stop_found_server && !nothing_of_its_own_listens(seen);
+    (shows_server || may_be_silent).then_some(LiveServer { port: reg.get_config(id)?.port, listening: true })
 }
 
 pub fn refuse_move_with_live_server(
@@ -488,7 +502,7 @@ pub fn refuse_move_with_live_server(
     let config = reg.get_config(id).ok_or_else(|| format!("no instance with id {id}"))?;
     let may_be_idle = matches!(reg.get_phase(id), Some(InstancePhase::Stopped | InstancePhase::Error(_)));
     let server_alive =
-        matches!(seen.note, NoteSeen::Live(_)) || unnoted_phase(reg, id, driver, seen) == InstancePhase::Running;
+        matches!(seen.note, NoteSeen::Live(_)) || unnoted_phase(driver, seen) == InstancePhase::Running;
     if may_be_idle && !server_alive {
         return Ok(());
     }
@@ -544,33 +558,12 @@ pub fn port_conflict_message(port: u16, holder: Option<&str>) -> String {
     }
 }
 
-pub fn shared_port_message(reg: &InstanceRegistry, id: Uuid) -> Option<String> {
-    let config = reg.get_config(id)?;
-    let server = match config.server_type {
-        ServerType::MlxLm => "mlx-lm",
-        ServerType::Ollama => "Ollama",
-        ServerType::External => return None,
-    };
-    let port = config.port;
-    let sharing = reg.all_configs().filter(|c| c.port == port && c.server_type == config.server_type);
-    let names: Vec<String> = sharing.map(|c| format!("\"{}\"", c.name)).collect();
-    let users = match names.as_slice() {
-        [] | [_] => return None,
-        [one, other] => format!("{one} and {other} both"),
-        [others @ .., last] => format!("{} and {last} all", others.join(", ")),
-    };
-    Some(format!(
-        "Port {port} is taken. An {server} server is already running on this port, but {users} use it, so LocalBar can't tell which one it belongs to. Stop that server where you started it, or give each instance its own port."
-    ))
+fn shared_port_phase(shared: &SharedPort) -> InstancePhase {
+    error_phase(InstanceErrorKind::PortConflict { port: shared.port }, &shared.message)
 }
 
-fn shared_port_error(reg: &InstanceRegistry, id: Uuid) -> Option<InstancePhase> {
-    let port = reg.get_config(id)?.port;
-    shared_port_message(reg, id).map(|message| error_phase(InstanceErrorKind::PortConflict { port }, &message))
-}
-
-pub fn refuse_on_shared_port(reg: &mut InstanceRegistry, id: Uuid) -> Vec<LifecycleEvent> {
-    let Some(error) = shared_port_error(reg, id) else { return vec![] };
+pub fn refuse_on_shared_port(reg: &mut InstanceRegistry, id: Uuid, shared: &SharedPort) -> Vec<LifecycleEvent> {
+    let error = shared_port_phase(shared);
     reg.set_observed_phase(id, error.clone());
     vec![LifecycleEvent::PhaseChanged(id, error)]
 }

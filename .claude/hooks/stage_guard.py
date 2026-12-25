@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
 
 BLOCK_EXIT = 2
-SEPARATORS = {"&&", "||", ";", "|", "&", "(", ")", "\n"}
+SEPARATORS = {"&&", "||", ";", "|", "&", "(", ")"}
+JOINED_SEPARATORS = re.compile(r"[;&|()]{2,}")
+QUOTED_JOINED_OR_STRAY = re.compile(
+    r"""\$'(?P<dollar_quoted>(?:\\.|[^'\\])*)'"""
+    r"""|\\.|'[^']*'|"(?:\\.|[^"\\])*\""""
+    r"""|(?P<joined>(?<![()])\)(?=[;&|])|[;&|](?=\((?![()])))"""
+    r"""|(?P<stray>['"\\])""", re.DOTALL)
 GIT_OPTIONS_WITH_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
 BULK_ADD_ARGS = {"-A", "--all", "-u", "--update", "--no-ignore-removal", ".", "./", ":/", ":.", "*"}
 BULK_ADD_LETTERS = set("Au")
@@ -23,25 +30,45 @@ MESSAGE = (
 )
 
 
-def tokens(command):
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()")
+def marked(match):
+    if match["dollar_quoted"] is not None:
+        return shlex.quote(match["dollar_quoted"])
+    if match["joined"]:
+        return match[0] + " "
+    return "\\" + match[0] if match["stray"] else match[0]
+
+
+def words(text):
+    lexer = shlex.shlex(QUOTED_JOINED_OR_STRAY.sub(marked, text), posix=True, punctuation_chars=";&|()")
     lexer.whitespace_split = True
     lexer.commenters = ""
-    try:
-        return list(lexer)
-    except ValueError:
-        return command.split()
+    return list(lexer)
+
+
+def has_a_stray_quote(text):
+    return any(match["stray"] for match in QUOTED_JOINED_OR_STRAY.finditer(text))
+
+
+def tokens(command):
+    one_line = command.replace("\n", " ; ")
+    if not has_a_stray_quote(one_line):
+        return words(one_line)
+    return [token for line in command.split("\n") for token in (*words(line), ";")]
+
+
+def split_at(is_separator, words_and_separators):
+    part = []
+    for token in words_and_separators:
+        if is_separator(token):
+            yield part
+            part = []
+        else:
+            part.append(token)
+    yield part
 
 
 def segments(command):
-    current = []
-    for token in tokens(command.replace("\n", " ; ")):
-        if token in SEPARATORS:
-            yield current
-            current = []
-        else:
-            current.append(token)
-    yield current
+    return split_at(SEPARATORS.__contains__, tokens(command))
 
 
 def is_git(token):
@@ -85,7 +112,8 @@ def cluster_has_all(arg):
 
 
 def takes_separate_value(arg):
-    return short_cluster(arg) and arg[-1] in COMMIT_LETTERS_WITH_VALUE and not cluster_has_all(arg)
+    value_letters = [index for index, letter in enumerate(arg) if letter in COMMIT_LETTERS_WITH_VALUE]
+    return short_cluster(arg) and value_letters[:1] == [len(arg) - 1]
 
 
 def bulk_commit(args):
@@ -113,6 +141,15 @@ def stages_everything(segment):
     return False
 
 
+def whole_then_parts(segment):
+    yield segment
+    yield from split_at(JOINED_SEPARATORS.fullmatch, segment)
+
+
+def staging_part(segment):
+    return next((part for part in whole_then_parts(segment) if stages_everything(part)), None)
+
+
 def moved_to(directory, segment):
     if not segment or segment[0] != "cd":
         return directory
@@ -130,8 +167,9 @@ def git_directory(directory, segment):
 def blocked_segment(command, cwd=""):
     directory = cwd
     for segment in segments(command):
-        if stages_everything(segment):
-            return segment, git_directory(directory, segment)
+        part = staging_part(segment)
+        if part is not None:
+            return part, git_directory(directory, part)
         directory = moved_to(directory, segment)
     return None, directory
 
