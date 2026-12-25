@@ -59,7 +59,7 @@ The decision functions (`lifecycle`, `quit`, `effective_params`) stay in `localb
 ```text
 localbar-core/src/
 ├── host/              ProcessHost port: spawn_detached(SpawnSpec), alive, listener_on, args, stop
-│                      OS adapter (lsof, ps, kill, the login-shell PATH of D16) and a fake adapter
+│                      OS adapter (lsof, ps, kill, the login-shell PATH of D16); its fake is in testing.rs
 ├── manager/           InstanceManager: owns the registry, the host and the driver factory;
 │                      start, stop, snapshot; emits events; no Tauri
 ├── lifecycle.rs       phase decisions (D12), called by the manager
