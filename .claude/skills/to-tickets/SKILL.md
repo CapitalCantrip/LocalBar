@@ -37,6 +37,8 @@ Break the work into **tracer bullet** tickets.
 
 Give each ticket its **blocking edges**: the other tickets that must complete before it can start. A ticket with no blockers can start immediately.
 
+Write each acceptance criterion against something that exists, or that this ticket or an earlier one builds. A criterion that only invented input could meet, such as upgrading an older format version before any release has written one, is a question for the builder, not a criterion. End a criterion that only a real device shows, such as a finger dragging on a phone, with `(real device)`.
+
 **Wide refactors are the exception to vertical slicing.** A **wide refactor** is one mechanical change (rename a column, retype a shared symbol) whose **blast radius** fans across the whole codebase, so a single edit breaks thousands of call sites at once and no vertical slice can land green. Don't force it into a tracer bullet; sequence it as **expand–contract**. First expand: add the new form beside the old so nothing breaks. Then migrate the call sites over in batches sized by blast radius (per package, per directory), each batch its own ticket blocked by the expand, keeping CI green batch to batch because the old form still exists. Finally contract: delete the old form once no caller remains, in a ticket blocked by every migrate batch. When even the batches can't stay green alone, keep the sequence but let them share an integration branch that all block a final integrate-and-verify ticket; green is promised only there.
 
 ### 4. Quiz the user
@@ -46,6 +48,7 @@ Present the proposed breakdown as a numbered list. For each ticket, show:
 - **Title**: short descriptive name
 - **Blocked by**: which other tickets (if any) must complete first
 - **What it delivers**: the end-to-end behaviour this ticket makes work
+- **Acceptance criteria**: each one, with its `(real device)` tag when it has one
 - **Rules to watch**: the `CODING_STANDARDS.md` rule numbers that apply to what the ticket touches (for example "rules 2, 3 and 13"); none when the project has no `CODING_STANDARDS.md`
 
 Ask the user:
@@ -53,6 +56,8 @@ Ask the user:
 - Does the granularity feel right? (too coarse / too fine)
 - Are the blocking edges correct: does each ticket only depend on tickets that genuinely gate it?
 - Should any tickets be merged or split further?
+- Could any criterion be met only with invented input?
+- Is each `(real device)` criterion one that only a real device shows, and is any missing?
 
 Iterate until the user approves the breakdown.
 
