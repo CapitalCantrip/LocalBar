@@ -100,12 +100,13 @@ struct Neighbour {
     note: Option<LaunchNote>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum StopTarget {
     NotedGroup(u32),
     FoundListener(u32),
-    NoServerFound,
-    AnotherInstancesServer,
+    OutOfReach,
+    NoServer,
+    OnSharedPort { refusal: String },
 }
 
 pub struct ManagerParts {
@@ -172,12 +173,7 @@ impl InstanceManager {
         let _turn = self.take_turn(id);
         let subject = self.subject(id)?;
         self.remember_note(id, subject.note.clone());
-        let target = self.stop_target(&subject, &held)?;
-        let grace = self.begin_stop(id, &*subject.driver);
-        let result = self.end(&subject.config, target, grace, &held);
-        let events = lifecycle::finish_stop(&mut self.lock().registry, id, &result);
-        self.emit(events);
-        result
+        self.stop_server(&subject, &held)
     }
 
     pub fn refresh(&self) {
@@ -396,7 +392,7 @@ impl InstanceManager {
         }
         match self.shared_port_message(id) {
             Some(message) if lifecycle::serves(&*subject.driver, &probe) => {
-                let events = lifecycle::refuse_start_on_shared_port(&mut self.lock().registry, id);
+                let events = lifecycle::refuse_on_shared_port(&mut self.lock().registry, id);
                 self.emit(events);
                 Err(message)
             }
@@ -490,20 +486,43 @@ impl InstanceManager {
         Duration::from_secs_f64(plan.grace_secs.max(0.0))
     }
 
+    fn stop_server(&self, subject: &Subject, held: &HeldPorts) -> Result<StopOutcome, String> {
+        let id = subject.config.id;
+        let grace = self.begin_stop(id, &*subject.driver);
+        let target = self.stop_target(subject, held);
+        if let Ok(StopTarget::OnSharedPort { refusal }) = target {
+            let events = lifecycle::refuse_on_shared_port(&mut self.lock().registry, id);
+            self.emit(events);
+            return Err(refusal);
+        }
+        let result = target.and_then(|target| self.end(&subject.config, target, grace, held));
+        let events = lifecycle::finish_stop(&mut self.lock().registry, id, &result);
+        self.emit(events);
+        result
+    }
+
     fn stop_target(&self, subject: &Subject, held: &HeldPorts) -> Result<StopTarget, String> {
         if let Some((note, _)) = self.live_note(subject)? {
             return Ok(StopTarget::NotedGroup(note.pid));
         }
         self.delete_note(&subject.config, held)?;
-        let listener = self.listener(subject.config.server_type, subject.config.port);
+        let ServerInstanceConfig { id, server_type, port, .. } = subject.config;
+        if server_type == ServerType::External {
+            return Ok(StopTarget::OutOfReach);
+        }
+        let listener = self.listener(server_type, port);
         if matches!(self.owner_of(subject, listener.as_ref())?, ListenerOwner::AnotherInstance(_)) {
-            return Ok(StopTarget::AnotherInstancesServer);
+            return Ok(StopTarget::NoServer);
         }
         let recognised = lifecycle::recognised_pid(&*subject.driver, listener.as_ref());
-        match self.shared_port_message(subject.config.id) {
-            Some(refusal) if recognised.is_some() || self.answers(subject) => Err(refusal),
-            _ => Ok(recognised.map_or(StopTarget::NoServerFound, StopTarget::FoundListener)),
+        if recognised.is_none() && !self.answers(subject) {
+            return Ok(StopTarget::NoServer);
         }
+        Ok(match (self.shared_port_message(id), recognised) {
+            (Some(refusal), _) => StopTarget::OnSharedPort { refusal },
+            (None, Some(pid)) => StopTarget::FoundListener(pid),
+            (None, None) => StopTarget::OutOfReach,
+        })
     }
 
     fn end(
@@ -513,23 +532,21 @@ impl InstanceManager {
         grace: Duration,
         held: &HeldPorts,
     ) -> Result<StopOutcome, String> {
-        match target {
+        let (kill, outcome) = match target {
             StopTarget::NotedGroup(group) => {
                 self.host.stop_group(group, grace)?;
                 self.delete_note(config, held)?;
-                Ok(StopOutcome::Stopped)
+                (StopKill::NotedGroup, StopOutcome::Stopped)
             }
             StopTarget::FoundListener(pid) => {
                 self.host.stop(pid, grace)?;
-                self.stop_verdict(StopKill::AdoptedPid, config).map(|()| StopOutcome::Stopped)
+                (StopKill::AdoptedPid, StopOutcome::Stopped)
             }
-            StopTarget::NoServerFound => self.stop_verdict(StopKill::Nothing, config).map(|()| StopOutcome::NotRunning),
-            StopTarget::AnotherInstancesServer => Ok(StopOutcome::NotRunning),
-        }
-    }
-
-    fn stop_verdict(&self, kill: StopKill, config: &ServerInstanceConfig) -> Result<(), String> {
-        lifecycle::stop_outcome(kill, config.port, self.host.port_is_open(&config.host, config.port))
+            StopTarget::OutOfReach => (StopKill::Nothing, StopOutcome::NotRunning),
+            StopTarget::NoServer | StopTarget::OnSharedPort { .. } => (StopKill::NoServer, StopOutcome::NotRunning),
+        };
+        let port_still_open = self.host.port_is_open(&config.host, config.port);
+        lifecycle::stop_outcome(kill, config.port, port_still_open).map(|()| outcome)
     }
 
     fn answers(&self, subject: &Subject) -> bool {

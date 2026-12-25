@@ -529,7 +529,7 @@ fn shared_port_error(reg: &InstanceRegistry, id: Uuid) -> Option<InstancePhase> 
     shared_port_message(reg, id).map(|message| error_phase(InstanceErrorKind::PortConflict { port }, &message))
 }
 
-pub fn refuse_start_on_shared_port(reg: &mut InstanceRegistry, id: Uuid) -> Vec<LifecycleEvent> {
+pub fn refuse_on_shared_port(reg: &mut InstanceRegistry, id: Uuid) -> Vec<LifecycleEvent> {
     let Some(error) = shared_port_error(reg, id) else { return vec![] };
     reg.set_observed_phase(id, error.clone());
     vec![LifecycleEvent::PhaseChanged(id, error)]
@@ -577,9 +577,10 @@ pub fn fail_start(reg: &mut InstanceRegistry, id: Uuid, kind: InstanceErrorKind,
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopKill {
-    SpawnedChild,
+    NotedGroup,
     AdoptedPid,
     Nothing,
+    NoServer,
 }
 
 pub fn stop_outcome(kill: StopKill, port: u16, port_still_open: bool) -> Result<(), String> {
@@ -588,7 +589,7 @@ pub fn stop_outcome(kill: StopKill, port: u16, port_still_open: bool) -> Result<
             "LocalBar didn't start this server, so it wasn't stopped. It is still listening on port {port}."
         )),
         (StopKill::AdoptedPid, true) => Err(format!("The server was stopped, but port {port} is still in use.")),
-        (StopKill::SpawnedChild, _) | (_, false) => Ok(()),
+        (StopKill::NotedGroup | StopKill::NoServer, _) | (_, false) => Ok(()),
     }
 }
 
@@ -1613,8 +1614,9 @@ mod tests {
     }
 
     #[test]
-    fn stop_of_spawned_child_succeeds_even_if_port_still_open() {
-        assert_eq!(stop_outcome(StopKill::SpawnedChild, 8090, true), Ok(()));
+    fn stop_of_a_noted_group_or_of_nothing_running_succeeds_even_if_a_stranger_has_the_port() {
+        assert_eq!(stop_outcome(StopKill::NotedGroup, 8090, true), Ok(()));
+        assert_eq!(stop_outcome(StopKill::NoServer, 8090, true), Ok(()));
     }
 
     #[test]
