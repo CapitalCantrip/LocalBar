@@ -15,6 +15,7 @@ use localbar_core::types::{ServerInstanceConfig, ServerType};
 
 const SHELL_WITHOUT_A_PATH: &str = "/usr/bin/false";
 const FAKE_SERVER_SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_mlx_server.rs");
+const APP_MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../localbar-tauri/Cargo.toml");
 const RUNNING_WAIT: Duration = Duration::from_secs(20);
 const COMMAND_WAIT: Duration = Duration::from_secs(60);
 const STILL_LOADING_MS: &str = "120000";
@@ -447,6 +448,14 @@ fn a_missing_executable_gives_the_same_error_as_the_app() {
     let in_the_app = exec_path::resolve_command("localbar-definitely-missing-server").unwrap_err().message();
     assert!(!output.status.success());
     assert_eq!(String::from_utf8(output.stderr).unwrap(), format!("localbar: {in_the_app}\n"));
+}
+
+#[test]
+fn the_command_line_shows_the_apps_version() {
+    let manifest = std::fs::read_to_string(APP_MANIFEST).unwrap();
+    let version = manifest.lines().find_map(|line| line.strip_prefix("version = ")).unwrap().trim_matches('"');
+    let output = Command::new(env!("CARGO_BIN_EXE_localbar")).arg("--version").output().unwrap();
+    assert_eq!(text(&output.stdout), format!("localbar {version}\n"));
 }
 
 #[test]
