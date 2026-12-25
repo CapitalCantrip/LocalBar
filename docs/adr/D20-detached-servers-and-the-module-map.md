@@ -46,7 +46,7 @@ Because the port is how a server is found (the lookup matches the port, whatever
 - Configured duplicates stay valid while they are not active. Adopt as External and the shared 11434 default rely on that, and existing configuration is not migrated. External instances are exempt, since they are never signalled.
 - Stop finds a server by its port only for an instance whose own phase is active. Stopping or removing an instance that is Stopped signals nothing, so it can never take down another instance's server on the same port.
 - Host and port cannot change while an instance is in any phase but Stopped. The manager rejects the edit.
-- Removing an instance that is not Stopped runs the one stop path first. If the stop fails, the removal is refused.
+- Removing an instance that is not Stopped runs the one stop path first. If LocalBar can't stop the server (the instance is External, the process is not recognised or could belong to another instance, or the stop failed), the instance is still removed and the server is left alone. That removal is never silent: its result says the server is still running, names the instance and the port, and says LocalBar no longer manages it, so the user must stop it where they started it. Refusing would leave the user with an instance they can never remove (#144).
 
 S1a builds these rules into the manager, and S1b removes the Tauri paths that skip them.
 
@@ -124,6 +124,7 @@ This settles the three questions *Consequences* left open for S1a, and how the p
 - If the note cannot be written, the start stops the new server and fails.
 - Starting an instance that is already starting or running succeeds and says so. This holds past the startup timeout: a server with a live note is never started a second time.
 - **Known limits.** If LocalBar is killed between starting a server and writing its note, the server is found only once it listens. A server that moves itself out of its process group is treated as one LocalBar did not start.
+- An External instance has no launch note of its own. If its id has one, because `state.json` was edited by hand, LocalBar ignores the note and leaves the file where it is, so the server it names is never signalled.
 
 ### Noticing servers started or stopped elsewhere
 
