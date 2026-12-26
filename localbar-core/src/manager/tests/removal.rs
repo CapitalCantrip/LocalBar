@@ -307,9 +307,9 @@ fn a_loading_server_that_will_not_stop_is_not_left_to_an_instance_with_its_own_s
 
 #[test]
 fn a_server_that_will_not_stop_is_reported_as_such_even_if_another_instance_shows_it() {
-    for (other_type, launched) in [(ServerType::MlxLm, true), (ServerType::External, false)] {
+    for other_type in [ServerType::MlxLm, ServerType::External] {
         let (b, work, _) = pair([ServerType::MlxLm, other_type], PORT);
-        let server = if launched { b.launch(work) } else { b.server_started_by_hand(PORT) };
+        let server = b.launch(work);
         b.become_healthy(server);
         b.host.make_unstoppable();
         let removal = b.manager.remove(work).unwrap();
@@ -498,4 +498,47 @@ fn a_port_that_another_instances_server_has_since_taken_is_not_reported() {
     b.falls_silent_during_its_stop_and_then(move || host.listen(theirs, PORT));
     b.assert_removed_with_nothing_left(work);
     assert!(b.signalled_nothing() && b.host.alive(theirs));
+}
+
+#[test]
+fn removing_an_instance_whose_server_an_external_instance_also_uses_leaves_it_to_that_instance() {
+    for health in [HealthStatus::Healthy, HealthStatus::Unreachable] {
+        let (b, work, personal) = pair([ServerType::MlxLm, ServerType::External], PORT);
+        let server = b.server_started_by_hand(PORT);
+        b.answer(health);
+        assert_eq!(b.removed_with_server_left_to_others(work), (PORT, vec!["Personal".to_string()]));
+        assert!(b.signalled_nothing() && b.host.alive(server));
+        assert!(b.manages(personal));
+    }
+}
+
+#[test]
+fn removing_an_instance_still_stops_the_server_launched_for_it_beside_an_external_instance() {
+    let (b, work, _) = pair([ServerType::MlxLm, ServerType::External], PORT);
+    let server = b.launch(work);
+    b.become_healthy(server);
+    b.answer(HealthStatus::Unreachable);
+    b.assert_removed_with_nothing_left(work);
+    assert_eq!(b.host.stopped_groups(), vec![server]);
+}
+
+#[test]
+fn a_removal_is_not_held_up_by_an_external_instance_on_another_machine() {
+    let (work, mut other) = (instance("Work", ServerType::MlxLm, PORT), instance("Other", ServerType::External, PORT));
+    other.host = ANOTHER_MACHINE.into();
+    let b = bench(&[work.clone(), other]);
+    let server = b.server_started_by_hand(PORT);
+    b.assert_removed_with_nothing_left(work.id);
+    assert_eq!(b.host.stopped(), vec![server]);
+}
+
+#[test]
+fn a_removal_that_left_the_shared_server_alone_but_cannot_be_saved_keeps_the_instance_running() {
+    let folder = tempfile::tempdir().unwrap();
+    let configs = [instance("Work", ServerType::MlxLm, PORT), instance("Personal", ServerType::External, PORT)];
+    let b = bench_with(Box::new(ReadOnlyPersistence::new(folder.path().join(STATE_FILE_NAME))), &configs);
+    b.server_started_by_hand(PORT);
+    assert!(b.manager.remove(configs[0].id).unwrap_err().contains("read-only"));
+    assert!(b.signalled_nothing());
+    assert_eq!(b.phase(configs[0].id), InstancePhase::Running);
 }

@@ -376,7 +376,7 @@ fn a_read_only_manager_leaves_the_state_file_byte_identical() {
     b.become_healthy(pid);
     b.manager.refresh();
     assert_eq!(b.phase(config.id), InstancePhase::Running);
-    b.manager.stop(config.id).unwrap();
+    assert_eq!(b.manager.stop(config.id), Ok(StopOutcome::Stopped));
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 

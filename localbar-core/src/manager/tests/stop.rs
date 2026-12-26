@@ -1,4 +1,4 @@
-use super::refresh::{pair, OLLAMA_PORT, SHARED_PORT_MESSAGE};
+use super::refresh::{pair, ANOTHER_MACHINE, OLLAMA_PORT, SHARED_PORT_MESSAGE};
 use super::*;
 
 fn turned_external_by_hand(b: &Bench) -> Arc<InstanceManager> {
@@ -112,4 +112,192 @@ fn a_server_found_by_its_port_that_survives_stop_is_reported_as_failed() {
     b.host.make_unstoppable();
     assert!(b.manager.stop(id).unwrap_err().contains("survived SIGKILL"));
     assert_eq!(b.error_kind(id), InstanceErrorKind::StopFailed);
+}
+
+fn shared_with_external() -> (Bench, Uuid, Uuid, u32) {
+    let (b, work, personal) = pair([ServerType::MlxLm, ServerType::External], PORT);
+    let server = b.server_started_by_hand(PORT);
+    b.answer(HealthStatus::Healthy);
+    b.manager.refresh();
+    (b, work, personal, server)
+}
+
+fn renamed(name: &str, config: &ServerInstanceConfig) -> ServerInstanceConfig {
+    ServerInstanceConfig { name: name.into(), ..config.clone() }
+}
+
+impl Bench {
+    fn asked(&self, id: Uuid) -> StopQuestion {
+        asked_by(&self.manager, id)
+    }
+
+    fn assert_asks_again(&self, manager: &InstanceManager, id: Uuid, shown: &StopQuestion) -> StopQuestion {
+        let Ok(StopOutcome::AskFirst(again)) = manager.stop_confirmed(id, shown) else { panic!("not asked again") };
+        assert!(self.signalled_nothing());
+        again
+    }
+}
+
+fn asked_by(manager: &InstanceManager, id: Uuid) -> StopQuestion {
+    let Ok(StopOutcome::AskFirst(question)) = manager.stop(id) else { panic!("not asked") };
+    question
+}
+
+fn names(question: &StopQuestion) -> Vec<&str> {
+    question.externals.iter().map(|external| external.name.as_str()).collect()
+}
+
+#[test]
+fn stopping_a_server_an_external_instance_also_uses_signals_nothing_until_the_user_confirms() {
+    let (b, work, personal, server) = shared_with_external();
+    let question = b.asked(work);
+    assert_eq!((question.name.as_str(), question.port), ("Work", PORT));
+    assert_eq!(question.externals, vec![ExternalInstance { id: personal, name: "Personal".into() }]);
+    assert!(b.signalled_nothing() && b.host.alive(server));
+
+    assert_eq!(b.manager.stop_confirmed(work, &question), Ok(StopOutcome::Stopped));
+    assert_eq!(b.host.stopped(), vec![server]);
+    assert_eq!(b.phase(work), InstancePhase::Stopped);
+}
+
+#[test]
+fn a_stop_the_user_does_not_confirm_leaves_the_instance_running() {
+    let (b, work, _, _) = shared_with_external();
+    b.asked(work);
+    assert_eq!(b.phase(work), InstancePhase::Running);
+    assert_eq!(b.events.lock().unwrap().last(), Some(&InstancePhase::Running));
+    assert_eq!(b.refreshed(work), InstancePhase::Running);
+}
+
+#[test]
+fn every_external_instance_on_the_same_machine_and_port_is_named_even_if_it_does_not_show_the_server() {
+    let work = instance("Work", ServerType::MlxLm, PORT);
+    let mut others = ["Local", "Everywhere", "Elsewhere"].map(|name| instance(name, ServerType::External, PORT));
+    others[0].host = "localhost".into();
+    others[1].host = "0.0.0.0".into();
+    others[2].host = ANOTHER_MACHINE.into();
+    let next_door = instance("Next door", ServerType::External, PORT + 1);
+    let b = bench(&[&[work.clone(), next_door], &others[..]].concat());
+    b.server_started_by_hand(PORT);
+    assert_eq!(names(&b.asked(work.id)), ["Local", "Everywhere"]);
+    assert!(b.signalled_nothing());
+}
+
+#[test]
+fn an_external_instance_on_another_machine_does_not_hold_up_a_stop() {
+    let (work, mut other) = (instance("Work", ServerType::MlxLm, PORT), instance("Other", ServerType::External, PORT));
+    other.host = ANOTHER_MACHINE.into();
+    let b = bench(&[work.clone(), other]);
+    let server = b.server_started_by_hand(PORT);
+    assert_eq!(b.manager.stop(work.id), Ok(StopOutcome::Stopped));
+    assert_eq!(b.host.stopped(), vec![server]);
+}
+
+#[test]
+fn a_server_launched_for_this_instance_is_stopped_without_asking_beside_an_external_instance() {
+    let (b, work, _) = pair([ServerType::MlxLm, ServerType::External], PORT);
+    let server = b.launch(work);
+    b.become_healthy(server);
+    assert_eq!(b.manager.stop(work), Ok(StopOutcome::Stopped));
+    assert_eq!(b.host.stopped_groups(), vec![server]);
+}
+
+#[test]
+fn a_confirmation_does_not_cover_another_server_even_with_the_same_pid() {
+    for same_pid in [true, false] {
+        let (b, work, _, server) = shared_with_external();
+        let shown = b.asked(work);
+        if same_pid {
+            b.host.reuse_pid(server, "mlx_lm.server");
+        } else {
+            b.host.exit(server);
+        }
+        let new = if same_pid { server } else { b.host.add_process("mlx_lm.server") };
+        b.host.listen(new, PORT);
+        let again = b.assert_asks_again(&b.manager, work, &shown);
+        assert_eq!(b.manager.stop_confirmed(work, &again), Ok(StopOutcome::Stopped));
+        assert_eq!(b.host.stopped(), vec![new]);
+    }
+}
+
+#[test]
+fn a_confirmation_does_not_cover_an_external_instance_the_user_was_not_shown() {
+    let (b, work, _, _) = shared_with_external();
+    let shown = b.asked(work);
+    let added = b.another_manager_with(&[&b.configs[..], &[instance("New", ServerType::External, PORT)]].concat());
+    assert_eq!(names(&b.assert_asks_again(&added, work, &shown)), ["Personal", "New"]);
+    let renamed = b.another_manager_with(&[b.configs[0].clone(), renamed("Mine", &b.configs[1])]);
+    assert_eq!(names(&b.assert_asks_again(&renamed, work, &shown)), ["Mine"]);
+}
+
+#[test]
+fn a_confirmation_still_holds_for_the_same_server_once_an_external_instance_is_gone() {
+    let (b, work, personal, server) = shared_with_external();
+    let shown = b.asked(work);
+    assert!(b.manager.remove(personal).is_ok());
+    assert_eq!(b.manager.stop_confirmed(work, &shown), Ok(StopOutcome::Stopped));
+    assert_eq!(b.host.stopped(), vec![server]);
+}
+
+#[test]
+fn a_confirmed_stop_refuses_a_server_the_user_was_not_shown_even_if_no_question_would_be_needed() {
+    for launched in [true, false] {
+        let (b, work, personal, server) = shared_with_external();
+        let shown = b.asked(work);
+        b.crash(server);
+        if launched {
+            b.launch(work);
+        } else {
+            assert!(b.manager.remove(personal).is_ok());
+            b.server_started_by_hand(PORT);
+        }
+        let before = b.refreshed(work);
+        let message = b.manager.stop_confirmed(work, &shown).unwrap_err();
+        assert!(message.contains("changed after you were asked") && message.contains("\"Work\""), "{message}");
+        assert!(b.signalled_nothing());
+        assert_eq!(b.phase(work), before);
+        assert_eq!(b.manager.stop(work), Ok(StopOutcome::Stopped));
+    }
+}
+
+#[test]
+fn confirming_after_the_server_has_gone_finds_nothing_to_stop() {
+    let (b, work, _, server) = shared_with_external();
+    let shown = b.asked(work);
+    b.crash(server);
+    assert_eq!(b.manager.stop_confirmed(work, &shown), Ok(StopOutcome::NotRunning));
+    assert!(b.signalled_nothing());
+}
+
+#[test]
+fn a_confirmed_stop_still_refuses_when_another_instance_of_its_type_shares_the_port() {
+    let (b, work, _, _) = shared_with_external();
+    let shown = b.asked(work);
+    let shared = b.another_manager_with(&[&b.configs[..], &[instance("Third", ServerType::MlxLm, PORT)]].concat());
+    assert!(shared.stop_confirmed(work, &shown).unwrap_err().contains("LocalBar can't tell which one it belongs to"));
+    assert!(b.signalled_nothing());
+}
+
+#[test]
+fn stopping_the_external_instance_itself_is_refused_as_before_beside_an_instance_of_the_servers_type() {
+    let (b, _, personal, server) = shared_with_external();
+    let message = b.manager.stop(personal).unwrap_err();
+    assert_eq!(
+        message,
+        "LocalBar didn't start this server, so it wasn't stopped. It is still listening on port 8080."
+    );
+    assert!(b.signalled_nothing() && b.host.alive(server));
+}
+
+#[test]
+fn the_question_names_the_external_instances_that_use_the_server() {
+    let (b, work, _, _) = shared_with_external();
+    let one = b.asked(work);
+    assert_eq!(
+        one.to_string(),
+        "\"Personal\" is an External instance that uses the same server as \"Work\", on port 8080. LocalBar didn't launch it for \"Work\", so you may be running it yourself."
+    );
+    let externals = [&one.externals[..], &one.externals[..]].concat();
+    let several = StopQuestion { externals, ..one };
+    assert!(several.to_string().starts_with("\"Personal\", \"Personal\" are External instances that use the same"));
 }

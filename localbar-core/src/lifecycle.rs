@@ -1,3 +1,4 @@
+use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -659,6 +660,71 @@ pub enum StopKill {
     AdoptedPid,
     Nothing,
     NoServer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ServerProcess {
+    pub(crate) pid: u32,
+    pub(crate) start_time: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalInstance {
+    pub id: Uuid,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StopQuestion {
+    pub name: String,
+    pub port: u16,
+    pub externals: Vec<ExternalInstance>,
+    pub(crate) server: ServerProcess,
+}
+
+impl StopQuestion {
+    fn covers(&self, now: &Self) -> bool {
+        self.server == now.server && now.externals.iter().all(|external| self.externals.contains(external))
+    }
+}
+
+impl fmt::Display for StopQuestion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { name, port, externals, .. } = self;
+        let names = externals.iter().map(|external| format!("\"{}\"", external.name)).collect::<Vec<_>>().join(", ");
+        let also = match externals.as_slice() {
+            [_] => "is an External instance that uses",
+            _ => "are External instances that use",
+        };
+        write!(f, "{names} {also} the same server as \"{name}\", on port {port}. LocalBar didn't launch it for \"{name}\", so you may be running it yourself.")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StopPermission {
+    Granted,
+    AskFirst(StopQuestion),
+    ServerChanged,
+}
+
+pub(crate) fn stop_permission(found_by_port: Option<StopQuestion>, confirmed: Option<&StopQuestion>) -> StopPermission {
+    match (found_by_port, confirmed) {
+        (None, None) => StopPermission::Granted,
+        (None, Some(_)) => StopPermission::ServerChanged,
+        (Some(now), Some(shown)) if shown.covers(&now) => StopPermission::Granted,
+        (Some(now), Some(_)) if now.externals.is_empty() => StopPermission::ServerChanged,
+        (Some(now), None) if now.externals.is_empty() => StopPermission::Granted,
+        (Some(now), _) => StopPermission::AskFirst(now),
+    }
+}
+
+pub(crate) fn server_changed_message(name: &str, port: u16) -> String {
+    format!("The server on port {port} changed after you were asked about stopping it, so nothing was stopped. Stop \"{name}\" again if you still want to.")
+}
+
+pub(crate) fn leave_as_it_was(reg: &mut InstanceRegistry, id: Uuid, before: InstancePhase) -> Vec<LifecycleEvent> {
+    reg.set_observed_phase(id, before.clone());
+    vec![LifecycleEvent::PhaseChanged(id, before)]
 }
 
 pub fn not_started_here_message(port: u16) -> String {

@@ -358,7 +358,7 @@ fn a_noted_server_that_another_process_stops_shows_as_stopped() {
     b.become_healthy(pid);
     assert_eq!(b.refreshed(id), InstancePhase::Running);
     b.answer(HealthStatus::Unreachable);
-    b.another_manager().stop(id).unwrap();
+    assert_eq!(b.another_manager().stop(id), Ok(StopOutcome::Stopped));
     assert_eq!(b.refreshed(id), InstancePhase::Stopped);
     assert_eq!(b.refreshed(id), InstancePhase::Stopped);
 }
@@ -371,7 +371,7 @@ fn a_running_server_that_start_joined_and_another_process_then_stops_shows_as_st
     b.become_healthy(pid);
     assert_eq!(joiner.start(id), Ok(StartOutcome::AlreadyRunning { pid: Some(pid) }));
     b.answer(HealthStatus::Unreachable);
-    starter.stop(id).unwrap();
+    assert_eq!(starter.stop(id), Ok(StopOutcome::Stopped));
     assert_eq!(b.refreshed(id), InstancePhase::Stopped);
 }
 
@@ -464,7 +464,7 @@ fn a_refresh_leaves_an_instance_this_manager_is_stopping_alone() {
         manager.refresh();
         *phase.lock().unwrap() = Some(phase_in(&manager, id));
     });
-    b.manager.stop(id).unwrap();
+    assert_eq!(b.manager.stop(id), Ok(StopOutcome::Stopped));
     assert_eq!(*seen.lock().unwrap(), Some(InstancePhase::Stopping));
 }
 
@@ -544,7 +544,7 @@ fn a_failed_stop_stays_an_error_even_with_a_healthy_server_until_another_process
     b.manager.stop(id).unwrap_err();
     assert_eq!(b.refreshed_error_kind(id), InstanceErrorKind::StopFailed);
     b.host.make_stoppable();
-    b.another_manager().stop(id).unwrap();
+    assert_eq!(b.another_manager().stop(id), Ok(StopOutcome::Stopped));
     b.answer(HealthStatus::Unreachable);
     assert_eq!(b.refreshed(id), InstancePhase::Stopped);
 }
@@ -593,7 +593,7 @@ fn an_error_worked_out_from_the_note_clears_when_another_process_stops_or_restar
         if restart {
             assert!(matches!(other.start(id), Ok(StartOutcome::Launched { .. })));
         } else {
-            other.stop(id).unwrap();
+            assert!(other.stop(id).is_ok());
         }
         let expected = if restart { InstancePhase::Starting } else { InstancePhase::Stopped };
         assert_eq!(b.refreshed(id), expected);

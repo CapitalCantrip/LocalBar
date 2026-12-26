@@ -36,17 +36,17 @@ The host reaps the children it spawned, so an exited server is not left as a zom
 
 ### One stop path
 
-Stopping finds the process, from the record if there is one and otherwise from the port, then runs one graceful stop: SIGTERM, a grace period, SIGKILL, and then checks that the port is free. If it is not, the instance goes to `Error(StopFailed)`, as D6's #75 addendum and D14 item 4 already say. It makes no difference whether this LocalBar process started the server. External instances are never signalled (D6's #75 addendum, and `recognises_process` is false for them).
+Stopping finds the process, from the record if there is one and otherwise from the port, then runs one graceful stop: SIGTERM, a grace period, SIGKILL, and then checks that the port is free. If it is not, the instance goes to `Error(StopFailed)`, as D6's #75 addendum and D14 item 4 already say. It makes no difference whether this LocalBar process started the server. Stop on an External instance never signals anything (D6's #75 addendum, and `recognises_process` is false for them).
 
 ### An instance's port is its identity
 
 Because the port is how a server is found (the lookup matches the port, whatever the host):
 
 - Two instances cannot be active on one port. An instance is active in any phase but Stopped. Starting one whose port an active instance holds is a port conflict, as it is today when the port is open.
-- Configured duplicates stay valid while they are not active. Adopt as External and the shared 11434 default rely on that, and existing configuration is not migrated. External instances are exempt, since they are never signalled.
+- Configured duplicates stay valid while they are not active. Adopt as External and the shared 11434 default rely on that, and existing configuration is not migrated. External instances are exempt, since Stop on one never signals anything.
 - Stop finds a server by its port only for an instance whose own phase is active. Stopping or removing an instance that is Stopped signals nothing, so it can never take down another instance's server on the same port.
 - Host and port cannot change while an instance is in any phase but Stopped. The manager rejects the edit.
-- Removing an instance that is not Stopped runs the one stop path first. If LocalBar can't stop the server (the instance is External, the process is not recognised, or the stop failed), the instance is still removed and the server is left alone. That removal is never silent: unless another instance shows the same server (next point), its result says the server is still running, names the instance and the port, and says LocalBar no longer manages it, so the user must stop it where they started it. Refusing would leave the user with an instance they can never remove (#144).
+- Removing an instance that is not Stopped runs the one stop path first. If LocalBar can't stop the server (the instance is External, the process is not recognised, or the stop failed), or leaves it alone because an External instance shares it ([addendum](#a-server-an-external-instance-also-uses)), the instance is still removed and the server is left alone. That removal is never silent: unless another instance shows the same server (next point), its result says the server is still running, names the instance and the port, and says LocalBar no longer manages it, so the user must stop it where they started it. Refusing would leave the user with an instance they can never remove (#144).
 - After that stop, removal looks at the server again. It reports one only if the instance's own server is running or that can't be ruled out, so a server that has gone is not reported because its launch note couldn't be deleted. If another instance on the same machine and port shows the same server, the result is a separate one (`ServerLeftToOthers`): it names those instances and says the server may be theirs, or, if LocalBar tried to stop it and failed, says so and why. It replaces the message above, because LocalBar still shows that server under another instance (#144).
 
 S1a builds these rules into the manager, and S1b removes the Tauri paths that skip them.
@@ -154,6 +154,16 @@ This settles the three questions *Consequences* left open for S1a, and how the p
   > An Ollama server is already running on this port, but "Work" and "Personal" both use it, so LocalBar can't tell which one it belongs to. Stop that server where you started it, or give each instance its own port.
 
 - If a launch note shows which instance holds the port, the conflict names that instance instead.
+
+### A server an External instance also uses
+
+Decided by the builder on 2026-12-26, in the final review of #138.
+
+- An External instance on the port doesn't change whose server it is: a server without a live launch note still belongs to the one non-External instance of its type. But the user may be running that server themselves, so stopping it through that instance needs their confirmation.
+- When Stop would signal a server it found by its port, and an External instance has the same port on the same machine, it signals nothing and returns a question naming those External instances. They count whether or not they show the server at that moment, since a busy server can miss a health check. A server with the instance's own live launch note is stopped without asking.
+- A confirmed stop runs the one stop path again, with every check. The confirmation covers only the server (PID and start time) and the External instances the question showed. If another server has the port, or there is an External instance the user wasn't shown, Stop asks again. If no question would be needed any more but the server is a different one, including one launched for this instance since, it stops nothing and says so.
+- Removing an instance never asks and never signals such a server. The result is `ServerLeftToOthers`, naming the External instances.
+- `localbar stop` asks in a terminal, and only `y` or `yes` stops the server. Elsewhere it stops nothing, fails and points to `--yes`, which answers the question in advance. The port lock is not held while it waits for the answer.
 
 ### Quit, to be built in T6
 

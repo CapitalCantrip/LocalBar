@@ -403,7 +403,7 @@ fn a_stop_that_finishes_while_a_refresh_is_looking_stays_stopped() {
     b.become_healthy(pid);
     let (manager, health) = (b.manager.clone(), b.health.clone());
     b.host.during_next_listener_lookup(move || {
-        manager.stop(id).unwrap();
+        assert_eq!(manager.stop(id), Ok(StopOutcome::Stopped));
         *health.lock().unwrap() = HealthStatus::Unreachable;
     });
     b.manager.refresh();
@@ -454,7 +454,7 @@ fn a_noted_servers_own_port_is_shown_after_the_instances_port_changed_until_the_
     let joined = moved_to(OTHER_PORT, &b);
     joined.start(id).unwrap();
     assert_eq!(ports_shown_in(&joined, id), (OTHER_PORT, Some(PORT)));
-    joined.stop(id).unwrap();
+    assert_eq!(joined.stop(id), Ok(StopOutcome::Stopped));
     assert_eq!(ports_shown_in(&joined, id), (OTHER_PORT, None));
     moved.refresh();
     assert_eq!(ports_shown_in(&moved, id), (OTHER_PORT, None));
