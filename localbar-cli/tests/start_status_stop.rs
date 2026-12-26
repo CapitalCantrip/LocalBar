@@ -1,6 +1,9 @@
 #![cfg(unix)]
 
+use std::fs::File;
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -27,6 +30,9 @@ const SHELL_RELEASED: &str = "shell-released";
 const RECOGNISED: &str = "mlx_lm.server";
 const UNRECOGNISED: &str = "somebody-elses-server";
 const INTERRUPTIONS: [(&str, i32); 3] = [("INT", libc::SIGINT), ("TERM", libc::SIGTERM), ("HUP", libc::SIGHUP)];
+const END_OF_INPUT: &str = "\u{4}";
+const QUESTION: &str = "Stop it anyway? [y/N]";
+const LEFT_RUNNING: &str = "localbar: Nothing was stopped";
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 struct Bench {
@@ -84,6 +90,24 @@ fn localbar_that_heeds_interruptions() -> Command {
         });
     }
     command
+}
+
+fn open_terminal() -> (File, OwnedFd) {
+    let (mut keyboard, mut terminal) = (-1, -1);
+    let (no_name, no_settings, no_size) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+    // SAFETY: both descriptors are written by openpty(3), which accepts null for the other three arguments.
+    let opened = unsafe { libc::openpty(&mut keyboard, &mut terminal, no_name, no_settings, no_size) };
+    assert_eq!(opened, 0);
+    // SAFETY: openpty succeeded, so both descriptors are open and nothing else owns them.
+    unsafe { (File::from_raw_fd(keyboard), OwnedFd::from_raw_fd(terminal)) }
+}
+
+fn finished(mut command: Child, args: &[&str]) -> Output {
+    if !eventually_within(COMMAND_WAIT, || command.try_wait().unwrap().is_some()) {
+        command.kill().unwrap();
+        panic!("{args:?} never finished");
+    }
+    command.wait_with_output().unwrap()
 }
 
 fn free_port() -> u16 {
@@ -209,7 +233,9 @@ impl Bench {
     }
 
     fn begin(&self, args: &[&str]) -> Child {
-        self.begin_through(Command::new(env!("CARGO_BIN_EXE_localbar")), args)
+        let mut command = Command::new(env!("CARGO_BIN_EXE_localbar"));
+        command.stdin(Stdio::null());
+        self.begin_through(command, args)
     }
 
     fn begin_ignoring_hangups(&self, args: &[&str]) -> Child {
@@ -233,13 +259,26 @@ impl Bench {
             .unwrap()
     }
 
+    fn begin_in_a_terminal(&self, args: &[&str]) -> (Child, File) {
+        let (keyboard, terminal) = open_terminal();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_localbar"));
+        command.stdin(terminal);
+        (self.begin_through(command, args), keyboard)
+    }
+
+    fn answering(&self, typed: &str, args: &[&str]) -> Output {
+        let (command, mut keyboard) = self.begin_in_a_terminal(args);
+        keyboard.write_all(typed.as_bytes()).unwrap();
+        finished(command, args)
+    }
+
+    fn share_a_server_run_by_hand(&self) -> Child {
+        self.put_on_one_port(&[("Fake", ServerType::MlxLm), ("Mine", ServerType::External)]);
+        self.run_server_by_hand(RECOGNISED)
+    }
+
     fn localbar(&self, args: &[&str]) -> Output {
-        let mut command = self.begin(args);
-        if !eventually_within(COMMAND_WAIT, || command.try_wait().unwrap().is_some()) {
-            command.kill().unwrap();
-            panic!("{args:?} never finished");
-        }
-        command.wait_with_output().unwrap()
+        finished(self.begin(args), args)
     }
 
     fn all_at_once(&self, commands: &[&[&str]]) -> Vec<Output> {
@@ -296,6 +335,15 @@ fn eventually_within(wait: Duration, mut condition: impl FnMut() -> bool) -> boo
         std::thread::sleep(POLL_INTERVAL);
     }
     true
+}
+
+fn read_until(output: &mut impl Read, expected: &str) {
+    let mut said = Vec::new();
+    while !text(&said).contains(expected) {
+        let mut byte = [0];
+        assert_eq!(output.read(&mut byte).unwrap(), 1, "ended without {expected:?}: {}", text(&said));
+        said.push(byte[0]);
+    }
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -398,6 +446,91 @@ fn a_server_localbar_does_not_recognise_is_left_running_and_the_stop_fails() {
         assert!(message.contains("LocalBar didn't start this server, so it wasn't stopped"), "{message}");
         assert!(server.try_wait().unwrap().is_none());
     }
+}
+
+#[test]
+fn stopping_a_server_an_external_instance_also_uses_asks_and_only_yes_stops_it() {
+    let bench = Bench::new();
+    let mut server = bench.share_a_server_run_by_hand();
+    for typed in ["n\n", "\n", "yep\n", END_OF_INPUT, "y\u{4}\u{4}"] {
+        let output = bench.answering(typed, &["stop", "Fake"]);
+        let asked = text(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{typed:?}: {asked}");
+        assert!(asked.contains("\"Mine\" is an External instance") && asked.contains(QUESTION), "{asked}");
+        assert!(asked.contains(LEFT_RUNNING), "{asked}");
+        assert!(output.stdout.is_empty() && server.try_wait().unwrap().is_none());
+    }
+    for typed in ["y\n", "YES\n"] {
+        let output = bench.answering(typed, &["stop", "Fake"]);
+        assert!(output.status.success(), "{typed:?}: {}", text(&output.stderr));
+        assert_eq!(text(&output.stdout), "Stopped \"Fake\".\n");
+        assert!(eventually(|| server.try_wait().unwrap().is_some()));
+        server = bench.run_server_by_hand(RECOGNISED);
+    }
+}
+
+#[test]
+fn outside_a_terminal_a_shared_server_is_only_stopped_with_yes() {
+    let bench = Bench::new();
+    let mut server = bench.share_a_server_run_by_hand();
+    let message = bench.fails(&["stop", "Fake"]);
+    assert!(message.contains("\"Mine\"") && message.contains("--yes") && !message.contains(QUESTION), "{message}");
+    assert!(server.try_wait().unwrap().is_none());
+    assert_eq!(bench.succeeds(&["stop", "Fake", "--yes"]), "Stopped \"Fake\".\n");
+    assert!(eventually(|| server.try_wait().unwrap().is_some()));
+}
+
+#[test]
+fn yes_changes_nothing_for_a_stop_that_would_not_ask() {
+    let bench = Bench::new();
+    let mut server = bench.share_a_server_run_by_hand();
+    assert!(bench.fails(&["stop", "Mine", "--yes"]).contains("LocalBar didn't start this server"));
+    bench.put_on_one_port(&[("Fake", ServerType::MlxLm), ("Second", ServerType::MlxLm), ("Mine", ServerType::External)]);
+    assert!(bench.fails(&["stop", "Fake", "--yes"]).contains("LocalBar can't tell which one it belongs to"));
+    assert!(server.try_wait().unwrap().is_none());
+}
+
+#[test]
+fn a_started_server_beside_an_external_instance_is_stopped_without_a_question() {
+    let bench = Bench::new();
+    bench.put_on_one_port(&[("Fake", ServerType::MlxLm), ("Mine", ServerType::External)]);
+    bench.succeeds(&["start", "Fake"]);
+    bench.status_until("Running");
+    let pid = bench.server_pid();
+    assert_eq!(bench.succeeds(&["stop", "Fake"]), "Stopped \"Fake\".\n");
+    assert!(!OsProcessHost.alive(pid));
+}
+
+#[test]
+fn a_stop_waiting_for_an_answer_does_not_hold_up_another_command_on_the_port() {
+    let bench = Bench::new();
+    let mut server = bench.share_a_server_run_by_hand();
+    let (mut waiting, mut keyboard) = bench.begin_in_a_terminal(&["stop", "Fake"]);
+    let mut asked = waiting.stderr.take().unwrap();
+    read_until(&mut asked, QUESTION);
+    assert_eq!(bench.succeeds(&["stop", "Fake", "--yes"]), "Stopped \"Fake\".\n");
+    assert!(eventually(|| server.try_wait().unwrap().is_some()));
+    keyboard.write_all(b"y\n").unwrap();
+    let output = finished(waiting, &["stop", "Fake"]);
+    assert!(output.status.success() && text(&output.stdout).starts_with("Nothing to stop"), "{output:?}");
+}
+
+#[test]
+fn an_answer_given_after_another_server_took_the_port_is_asked_for_again() {
+    let bench = Bench::new();
+    let mut shown = bench.share_a_server_run_by_hand();
+    let (mut waiting, mut keyboard) = bench.begin_in_a_terminal(&["stop", "Fake"]);
+    let mut asked = waiting.stderr.take().unwrap();
+    read_until(&mut asked, QUESTION);
+    shown.kill().unwrap();
+    shown.wait().unwrap();
+    let mut new = bench.run_server_by_hand(RECOGNISED);
+    keyboard.write_all(b"y\n").unwrap();
+    read_until(&mut asked, QUESTION);
+    assert!(new.try_wait().unwrap().is_none());
+    keyboard.write_all(b"n\n").unwrap();
+    assert_eq!(finished(waiting, &["stop", "Fake"]).status.code(), Some(1));
+    assert!(new.try_wait().unwrap().is_none());
 }
 
 #[test]

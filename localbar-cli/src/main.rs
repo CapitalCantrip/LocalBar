@@ -4,7 +4,7 @@
 mod instance_lookup;
 mod status_table;
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand};
 
 use localbar_core::drivers;
 use localbar_core::host::{exec_path, OsProcessHost};
-use localbar_core::manager::{InstanceManager, InstanceSnapshot, ManagerParts, StartOutcome, StopOutcome, SystemClock};
+use localbar_core::manager::{InstanceManager, InstanceSnapshot, ManagerParts, StartOutcome, StopOutcome, StopQuestion, SystemClock};
 use localbar_core::persistence::{default_data_dir, ReadOnlyPersistence, STATE_FILE_NAME};
 use localbar_core::registry::InstanceRegistry;
 use localbar_core::types::ServerType;
@@ -38,6 +38,8 @@ enum Command {
     Stop {
         #[arg(help = "The instance's name or id")]
         instance: String,
+        #[arg(long, help = "Stop its server without asking, even if an External instance uses it too")]
+        yes: bool,
     },
     #[command(about = "List every instance and what it is doing")]
     Status,
@@ -61,7 +63,7 @@ fn run(cli: Cli) -> Result<String, String> {
     let manager = open_manager(data_dir)?;
     match cli.command {
         Command::Start { instance } => start(&manager, &instance),
-        Command::Stop { instance } => stop(&manager, &instance),
+        Command::Stop { instance, yes } => stop(&manager, &instance, yes),
         Command::Status => {
             manager.refresh();
             Ok(status_table::render(&manager.snapshot()))
@@ -122,16 +124,57 @@ fn start(manager: &InstanceManager, wanted: &str) -> Result<String, String> {
     })
 }
 
-fn stop(manager: &InstanceManager, wanted: &str) -> Result<String, String> {
+fn stop(manager: &InstanceManager, wanted: &str, yes: bool) -> Result<String, String> {
     let instance = find(manager, wanted)?;
+    let outcome = manager.stop(instance.id)?;
+    finish_stop(manager, &instance, outcome, yes)
+}
+
+fn finish_stop(
+    manager: &InstanceManager,
+    instance: &InstanceSnapshot,
+    outcome: StopOutcome,
+    yes: bool,
+) -> Result<String, String> {
     let name = &instance.name;
-    Ok(match (manager.stop(instance.id)?, instance.server_type) {
+    Ok(match (outcome, instance.server_type) {
+        (StopOutcome::AskFirst(question), _) => {
+            confirm(&question, yes)?;
+            let outcome = manager.stop_confirmed(instance.id, &question)?;
+            return finish_stop(manager, instance, outcome, yes);
+        }
         (StopOutcome::Stopped, _) => format!("Stopped \"{name}\"."),
         (StopOutcome::NotRunning, ServerType::External) => format!("Nothing to stop: \"{name}\" isn't running."),
         (StopOutcome::NotRunning, _) => format!(
             "Nothing to stop: LocalBar sees no server for \"{name}\". If you or the app just started one, it may still be loading: stop it once `localbar status` shows Running."
         ),
     })
+}
+
+fn confirm(question: &StopQuestion, yes: bool) -> Result<(), String> {
+    if yes {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err(format!("{question} Nothing was stopped. Add --yes to stop it anyway."));
+    }
+    if answered_yes(question) {
+        return Ok(());
+    }
+    Err(format!("Nothing was stopped. The server on port {} is still running.", question.port))
+}
+
+fn answered_yes(question: &StopQuestion) -> bool {
+    let mut screen = std::io::stderr();
+    let _ = write!(screen, "{question}\nStop it anyway? [y/N] ");
+    let _ = screen.flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().read_line(&mut answer);
+    let Some(answer) = answer.strip_suffix('\n') else {
+        let _ = writeln!(screen);
+        return false;
+    };
+    matches!(answer.trim().to_lowercase().as_str(), "y" | "yes")
 }
 
 #[cfg(test)]
