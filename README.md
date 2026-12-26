@@ -157,7 +157,7 @@ localbar stop "Work"       # stop its server, even one that the app or you start
 - `start` returns once the server is launched. `localbar status` shows when it has loaded.
 - A command that fails says why and exits with a non-zero code. Starting a server that is already running, or stopping one that isn't, succeeds and says so.
 - `stop` on an External instance never touches its server, and no `stop` touches a process that LocalBar neither launched nor recognises.
-- `stop` only stops a server that `localbar start` launched if the instance's host is anything but `localhost`, a loopback address such as `127.0.0.1`, or `0.0.0.0` or `::`. This Mac's own network address and name count as anything else too. Any other server on that port is left running.
+- If the instance's host is anything other than `localhost`, a loopback address such as `127.0.0.1`, `0.0.0.0` or `::`, `stop` stops only a server that `localbar start` launched, and leaves any other server on that port running. This Mac's own network address and name count as other hosts too.
 - If an External instance uses the same server as the one you stop, and LocalBar has no record of launching that server, `stop` asks first.
 - It asks, and waits for the answer, whenever it runs in a terminal, even from a script. So scripts should always pass `--yes`, which stops the server without asking. Without a terminal, or with its input or error output redirected, it stops nothing and fails.
 - The app doesn't use the same code as the command line yet. Until it does:
