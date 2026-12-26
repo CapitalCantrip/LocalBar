@@ -68,14 +68,21 @@ fn stop_all(pids: impl Iterator<Item = u32>) -> bool {
     found.is_empty()
 }
 
-fn processes_naming(folder: &Path) -> Vec<u32> {
-    let listing = Command::new("ps").args(["-A", "-ww", "-o", "pid=,args="]).output().unwrap();
+fn own_processes_naming(folder: &Path) -> Vec<String> {
+    // SAFETY: getuid(2) takes no arguments and cannot fail.
+    let own_user = unsafe { libc::getuid() }.to_string();
+    let listing = Command::new("ps").args(["-U", &own_user, "-ww", "-o", "pid=,args="]).output().unwrap();
     let named = folder.file_name().unwrap().to_str().unwrap();
-    String::from_utf8_lossy(&listing.stdout)
-        .lines()
-        .filter(|line| line.contains(named))
-        .filter_map(|line| line.split_whitespace().next()?.parse().ok())
-        .collect()
+    text(&listing.stdout).lines().filter(|line| line.contains(named)).map(str::to_string).collect()
+}
+
+fn processes_naming(folder: &Path) -> Vec<u32> {
+    own_processes_naming(folder).iter().filter_map(|line| line.split_whitespace().next()?.parse().ok()).collect()
+}
+
+fn assert_no_process_names(folder: &Path) {
+    let left = own_processes_naming(folder);
+    assert!(left.is_empty(), "still running:\n{}", left.join("\n"));
 }
 
 fn localbar_that_heeds_interruptions() -> Command {
@@ -400,7 +407,7 @@ fn a_running_server_is_still_found_and_stopped_after_its_instance_moved_to_anoth
     assert!(!status.contains(&bench.config.port.to_string()), "{status}");
     assert!(bench.succeeds(&["start", "Fake"]).contains("already running"));
     assert!(bench.succeeds(&["stop", "Fake"]).contains("Stopped"));
-    assert!(processes_naming(bench.folder.path()).is_empty());
+    assert_no_process_names(bench.folder.path());
     assert!(bench.succeeds(&["status"]).contains(&format!("{}  Stopped", bench.config.port)));
 }
 
@@ -572,7 +579,7 @@ fn a_started_server_is_running_and_can_be_stopped_when_the_listener_lookup_fails
     bench.status_until("Running");
     assert!(bench.succeeds(&["start", "Fake"]).contains("already running"));
     assert_eq!(bench.succeeds(&["stop", "Fake"]), "Stopped \"Fake\".\n");
-    assert!(processes_naming(bench.folder.path()).is_empty());
+    assert_no_process_names(bench.folder.path());
 }
 
 #[test]
@@ -703,9 +710,10 @@ fn the_bench_leaves_no_process_behind_even_if_the_server_never_finished_loading(
     let bench = Bench::loading_for(STILL_LOADING_MS);
     let folder = bench.folder.path().to_path_buf();
     bench.succeeds(&["start", "Fake"]);
-    assert_eq!(processes_naming(&folder).len(), 1);
+    let running = own_processes_naming(&folder);
+    assert_eq!(running.len(), 1, "expected only the server:\n{}", running.join("\n"));
     drop(bench);
-    assert!(processes_naming(&folder).is_empty());
+    assert_no_process_names(&folder);
 }
 
 #[test]
