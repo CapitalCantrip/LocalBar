@@ -597,6 +597,12 @@ pub fn unidentified_server_message(port: u16, reason: &str) -> String {
     format!("LocalBar couldn't find out which process is using port {port}, so it stopped nothing: {reason}")
 }
 
+pub(crate) fn unknown_host_message(name: &str, host: &str, port: u16) -> String {
+    format!(
+        "LocalBar found a server on port {port} of this computer, but \"{name}\" uses the host {host}, which LocalBar doesn't recognise as this computer. It has no record of launching that server for \"{name}\", so it stopped nothing. To stop that server, stop it where you started it."
+    )
+}
+
 pub fn several_servers_message(port: u16, pids: &[u32]) -> String {
     let pids = pids.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
     format!(

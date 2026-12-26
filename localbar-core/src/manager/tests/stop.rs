@@ -114,6 +114,64 @@ fn a_server_found_by_its_port_that_survives_stop_is_reported_as_failed() {
     assert_eq!(b.error_kind(id), InstanceErrorKind::StopFailed);
 }
 
+const HOSTS_NOT_KNOWN_TO_BE_THIS_COMPUTER: [&str; 2] = [ANOTHER_MACHINE, "studio.local"];
+
+fn at_host(host: &str, name: &str, server_type: ServerType) -> ServerInstanceConfig {
+    ServerInstanceConfig { host: host.into(), ..instance(name, server_type, PORT) }
+}
+
+#[test]
+fn a_server_here_is_not_stopped_through_an_instance_whose_host_is_not_known_to_be_this_computer() {
+    for host in HOSTS_NOT_KNOWN_TO_BE_THIS_COMPUTER {
+        for beside_an_external_instance in [true, false] {
+            let mut configs = vec![at_host(host, "Work", ServerType::MlxLm)];
+            if beside_an_external_instance {
+                configs.push(at_host("localhost", "Mine", ServerType::External));
+            }
+            let b = bench(&configs);
+            let server = b.server_started_by_hand(PORT);
+            let message = b.manager.stop(configs[0].id).unwrap_err();
+            assert_eq!(message, format!("LocalBar found a server on port 8080 of this computer, but \"Work\" uses the host {host}, which LocalBar doesn't recognise as this computer. It has no record of launching that server for \"Work\", so it stopped nothing. To stop that server, stop it where you started it."));
+            assert_eq!(b.error_kind(configs[0].id), InstanceErrorKind::StopFailed);
+            assert!(b.signalled_nothing() && b.host.alive(server));
+        }
+    }
+}
+
+#[test]
+fn a_confirmation_does_not_stop_a_server_here_once_the_instance_has_another_computers_host() {
+    let (b, work, _, server) = shared_with_external();
+    let shown = b.asked(work);
+    let moved = ServerInstanceConfig { host: ANOTHER_MACHINE.into(), ..b.configs[0].clone() };
+    let changed = b.another_manager_with(&[moved, b.configs[1].clone()]);
+    assert!(changed.stop_confirmed(work, &shown).unwrap_err().contains("doesn't recognise as this computer"));
+    assert!(b.signalled_nothing() && b.host.alive(server));
+}
+
+#[test]
+fn a_server_launched_for_an_instance_is_running_and_stopped_whatever_its_host() {
+    for host in HOSTS_NOT_KNOWN_TO_BE_THIS_COMPUTER {
+        let config = at_host(host, "Work", ServerType::MlxLm);
+        let b = bench(std::slice::from_ref(&config));
+        let server = b.launch(config.id);
+        b.become_healthy(server);
+        assert_eq!(b.refreshed(config.id), InstancePhase::Running);
+        assert_eq!(b.manager.stop(config.id), Ok(StopOutcome::Stopped));
+        assert_eq!(b.host.stopped_groups(), vec![server]);
+    }
+}
+
+#[test]
+fn a_server_found_by_its_port_is_stopped_through_every_host_known_to_be_this_computer() {
+    for host in ["localhost", "Localhost", "127.0.0.1", "0.0.0.0", "::1"] {
+        let config = at_host(host, "Work", ServerType::MlxLm);
+        let b = bench(std::slice::from_ref(&config));
+        let server = b.server_started_by_hand(PORT);
+        assert_eq!(b.manager.stop(config.id), Ok(StopOutcome::Stopped), "{host}");
+        assert_eq!(b.host.stopped(), vec![server]);
+    }
+}
+
 fn shared_with_external() -> (Bench, Uuid, Uuid, u32) {
     let (b, work, personal) = pair([ServerType::MlxLm, ServerType::External], PORT);
     let server = b.server_started_by_hand(PORT);
