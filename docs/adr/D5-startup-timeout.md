@@ -1,6 +1,6 @@
 # ADR D5 — Server startup timeout: 120s default, per-instance override
 
-**Status:** Accepted  
+**Status:** Accepted; the per-instance override is not built yet (#156)  
 **Date:** 2026-07-12  
 **Deciders:** Jay
 
@@ -20,6 +20,8 @@ Relevant data points: mlx-lm loading a 70B 4-bit model on M2 Ultra from NVMe tak
 ## Decision
 
 **120 seconds default startup timeout, overridable per instance in advanced flags.**
+
+**The per-instance override is not built yet; #156 tracks it.** Every server gets 120 seconds. What this ADR says about the override, here and under *Consequences*, is the plan, and the timeout messages do not yet tell the user to change a setting.
 
 The default covers observed worst cases with a safety margin. Per-instance override is exposed as a `FlagDescriptor` under the advanced flags section (integer, seconds, min 30, no enforced max — power users with very large models or slow storage may need 300s+).
 

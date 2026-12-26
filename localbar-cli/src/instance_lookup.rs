@@ -32,6 +32,7 @@ mod tests {
             server_type: ServerType::MlxLm,
             host: "127.0.0.1".into(),
             port,
+            server_port: None,
             phase: InstancePhase::Stopped,
             pid: None,
         }

@@ -139,6 +139,35 @@ Note that `cargo tauri dev` inherits your terminal's environment, so it can hide
 
 ---
 
+## Command line
+
+`localbar` starts, stops and checks the servers you have set up in the app, so scripts and agents can drive them too. It isn't in the download yet, so build it from the repository root:
+
+```bash
+cargo build --release -p localbar-cli      # the command is target/release/localbar
+```
+
+```bash
+localbar status            # every instance, its port and what it is doing
+localbar start "Work"      # start an instance and leave its server running
+localbar stop "Work"       # stop its server, even one that the app or you started
+```
+
+- Give an instance's name or its id. If two share a name, the error lists their ids.
+- `start` returns once the server is launched. `localbar status` shows when it has loaded.
+- A command that fails says why and exits with a non-zero code. Starting a server that is already running, or stopping one that isn't, succeeds and says so.
+- `stop` on an External instance never touches its server, and no `stop` touches a process that LocalBar neither launched nor recognises.
+- If the instance's host is anything other than `localhost`, a loopback address such as `127.0.0.1`, `0.0.0.0` or `::`, `stop` stops only a server that `localbar start` launched, and leaves any other server on that port running. This Mac's own network address and name count as other hosts too.
+- If an External instance uses the same server as the one you stop, and LocalBar has no record of launching that server, `stop` asks first.
+- When `stop` has to ask, it does so whenever it runs in a terminal, even from a script, and waits for the answer. So scripts should always pass `--yes`, which answers in advance. Without `--yes`, it stops nothing and fails if there is no terminal, or if its input or error output is redirected.
+- The app doesn't use the same code as the command line yet. Until it does:
+  - A server that the app started can't be seen by the command line while it loads. `status` shows Stopped and `stop` finds nothing to stop, so run `stop` again once `status` shows Running.
+  - If you start a server with `localbar start` and stop it in the app, `status` says the server exited unexpectedly until the next `localbar start` or `localbar stop`.
+  - The command line has no record of the servers the app launched. If an External instance uses one of them too, `stop` asks about it like any other.
+- `--data-dir FOLDER` uses another LocalBar data folder. Add and edit instances in the app; the command line only reads them.
+
+---
+
 ## Project structure
 
 ```
@@ -146,8 +175,12 @@ localbar/
 ├── localbar-core/          # Pure Rust: server drivers, lifecycle, persistence, types
 │   └── src/
 │       ├── drivers/        # mlx-lm, Ollama, external drivers; for_instance builds one from the registry
+│       ├── host/           # Every spawn, probe and signal of a server process
+│       ├── manager/        # InstanceManager: start, stop, status, launch notes and port locks
+│       ├── lifecycle.rs    # Phase decisions, called by the manager
 │       ├── effective_params.rs # The params an instance runs with: driver defaults, model memory, instance params, profile
 │       └── types.rs        # Canonical types shared across crates
+├── localbar-cli/           # The `localbar` command: start, stop, status
 ├── localbar-tauri/         # Tauri app shell
 │   ├── src/lib.rs          # IPC commands, tray, window management
 │   ├── ui/src/             # React frontend
@@ -210,12 +243,13 @@ localbar/
 - Optionally keeps servers running when LocalBar quits, and restores them on the next launch. Asks which to start when several would launch at once
 - Lists Ollama models even when the Ollama app isn't running. Model folders can be set globally or per server
 - Each server type shows only the parameters it supports. mlx-lm parameters are remembered per model, for instances with none saved
+- A command line (`localbar start`, `stop`, `status`) for scripts and agents, [built from source](#command-line)
 - Several servers at once, with a memory warning before starting another
 - Tray popover for day-to-day control, plus a Settings window. The tray icon has four states
 - Shows the app version and checks GitHub once a day for new releases (can be turned off)
 
 **Planned:**
-- A command line (`localbar start`, `stop`, `status`, `logs`) so scripts and agents can drive it
+- `localbar logs`, and the command line included in the download
 - Server logs you can open when a start fails
 - Extra launch flags per server
 - llama.cpp driver

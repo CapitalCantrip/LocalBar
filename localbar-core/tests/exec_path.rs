@@ -5,8 +5,10 @@ use std::time::{Duration, Instant};
 
 use localbar_core::executable::{self, ShellFlavor, TargetOs, INTERACTIVE_LOGIN_SHELL_ARGS, LOGIN_SHELL_ARGS};
 use localbar_core::host::exec_path::{is_executable_file, resolve_command, run_shell_for_path, SHELL_READ_TIMEOUT};
+use localbar_core::host::{OsProcessHost, ProcessHost};
 
 const HOME_ENV_VAR: &str = "HOME";
+const SLOW_MACHINE_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn write_fake_shell(body: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -30,6 +32,30 @@ fn a_shell_that_hangs_is_killed_at_the_timeout() {
     std::fs::remove_file(&shell).ok();
     assert_eq!(result, None);
     assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn the_shell_runs_in_its_own_session_so_it_cannot_take_over_the_terminal() {
+    let shell = write_fake_shell("PATH=/usr/bin:/bin; PATH=/group/$(ps -o pgid= -p $$ | tr -d ' '); for script; do :; done; eval \"$script\"");
+    let result = run_shell_for_path(shell.to_str().unwrap(), &LOGIN_SHELL_ARGS, ShellFlavor::Posix, SLOW_MACHINE_TIMEOUT);
+    std::fs::remove_file(&shell).ok();
+    // SAFETY: getpgrp(2) takes no arguments and cannot fail.
+    let own_group = unsafe { libc::getpgrp() };
+    let reported = result.unwrap().remove(0);
+    assert!(reported.len() > "/group/".len(), "{reported}");
+    assert_ne!(reported, format!("/group/{own_group}"));
+}
+
+#[test]
+fn a_shell_killed_at_the_timeout_takes_its_helpers_with_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let pid_file = folder.path().join("helper");
+    let shell = write_fake_shell(&format!("sleep 60 & echo $! > '{}'; wait", pid_file.display()));
+    let result = run_shell_for_path(shell.to_str().unwrap(), &LOGIN_SHELL_ARGS, ShellFlavor::Posix, SHELL_READ_TIMEOUT);
+    std::fs::remove_file(&shell).ok();
+    let helper = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+    assert_eq!(result, None);
+    assert!(!OsProcessHost.alive(helper));
 }
 
 #[test]

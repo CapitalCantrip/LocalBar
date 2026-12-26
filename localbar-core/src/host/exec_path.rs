@@ -1,9 +1,9 @@
 use std::io::Read;
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use super::os;
 use crate::executable::{
     self, CommandResolver, ExecutableNotFound, ResolvedCommand, ShellFlavor, TargetOs,
     INTERACTIVE_LOGIN_SHELL_ARGS, LOGIN_SHELL_ARGS, PATH_ENV_VAR, SHELL_ENV_VAR,
@@ -12,15 +12,21 @@ use crate::executable::{
 pub const SHELL_READ_TIMEOUT: Duration = Duration::from_secs(4);
 const SHELL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const HOME_ENV_VAR: &str = "HOME";
-#[cfg(unix)]
-const ANY_EXECUTE_PERMISSION_BITS: u32 = 0o111;
+
+pub use os::is_executable_file;
 
 static SHELL_PATH: OnceLock<Option<Vec<String>>> = OnceLock::new();
 
 pub fn start_shell_path_read() {
-    std::thread::spawn(|| {
-        let _ = SHELL_PATH.set(read_login_shell_path());
-    });
+    std::thread::spawn(wait_for_shell_path);
+}
+
+pub fn end_shell_when_interrupted() {
+    os::end_temporary_session_when_interrupted();
+}
+
+pub fn wait_for_shell_path() {
+    SHELL_PATH.get_or_init(read_login_shell_path);
 }
 
 fn read_login_shell_path() -> Option<Vec<String>> {
@@ -31,14 +37,14 @@ fn read_login_shell_path() -> Option<Vec<String>> {
 }
 
 pub fn run_shell_for_path(shell: &str, args: &[&str], flavor: ShellFlavor, timeout: Duration) -> Option<Vec<String>> {
-    let mut child = Command::new(shell)
+    let mut command = Command::new(shell);
+    command
         .args(args)
         .arg(executable::path_print_script(flavor))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    let mut child = os::spawn_temporary_session(&mut command).ok()?;
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -47,14 +53,20 @@ pub fn run_shell_for_path(shell: &str, args: &[&str], flavor: ShellFlavor, timeo
         let _ = tx.send(buf);
     });
     let deadline = Instant::now() + timeout;
-    let exited = wait_until(&mut child, deadline);
-    if !exited {
-        let _ = child.kill();
-        let _ = child.wait();
+    if !exits_by(deadline, &mut child) {
         return None;
     }
     let buf = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()?;
     executable::parse_marked_path(&String::from_utf8_lossy(&buf), flavor)
+}
+
+fn exits_by(deadline: Instant, child: &mut std::process::Child) -> bool {
+    let exited = wait_until(child, deadline);
+    if !exited {
+        os::end_session(child);
+    }
+    os::forget_temporary_session();
+    exited
 }
 
 fn wait_until(child: &mut std::process::Child, deadline: Instant) -> bool {
@@ -73,22 +85,6 @@ pub fn search_path() -> Vec<String> {
     let home = std::env::var(HOME_ENV_VAR).ok();
     let fallbacks = executable::fallback_dirs(home.as_deref(), TargetOs::current());
     executable::merge_search_path(shell, &process, &fallbacks)
-}
-
-pub fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else { return false };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & ANY_EXECUTE_PERMISSION_BITS != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }
 
 pub fn resolve_command(configured: &str) -> Result<ResolvedCommand, ExecutableNotFound> {

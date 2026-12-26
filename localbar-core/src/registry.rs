@@ -10,6 +10,12 @@ use crate::types::{AppSettings, DiscoveryConfig, InstancePhase, ModelMemory, Mod
 pub struct InstanceRecord {
     pub config: ServerInstanceConfig,
     pub phase: InstancePhase,
+    observed: bool,
+}
+
+struct Launch {
+    pid: u32,
+    still_loading: bool,
 }
 
 pub struct InstanceRegistry {
@@ -21,6 +27,15 @@ pub struct InstanceRegistry {
     persistence: Box<dyn Persistence>,
     start_times: HashMap<Uuid, Instant>,
     adopted_pids: HashMap<Uuid, u32>,
+    launches: HashMap<Uuid, Launch>,
+}
+
+fn endpoints_on<'a>(
+    instance: &ServerInstanceConfig,
+    configs: impl Iterator<Item = &'a ServerInstanceConfig>,
+) -> HashMap<Uuid, (&'a str, u16, ServerType)> {
+    let relevant = configs.filter(|c| c.id == instance.id || c.port == instance.port);
+    relevant.map(|c| (c.id, (c.host.as_str(), c.port, c.server_type))).collect()
 }
 
 impl InstanceRegistry {
@@ -34,12 +49,13 @@ impl InstanceRegistry {
             persistence,
             start_times: HashMap::new(),
             adopted_pids: HashMap::new(),
+            launches: HashMap::new(),
         }
     }
 
     pub fn add_instance(&mut self, config: ServerInstanceConfig) -> Uuid {
         let id = config.id;
-        self.instances.push(InstanceRecord { config, phase: InstancePhase::Stopped });
+        self.instances.push(InstanceRecord { config, phase: InstancePhase::Stopped, observed: false });
         id
     }
 
@@ -48,14 +64,47 @@ impl InstanceRegistry {
             .ok_or_else(|| format!("remove_instance: no instance with id {id}"))?;
         self.instances.remove(pos);
         self.adopted_pids.remove(&id);
+        self.launches.remove(&id);
         Ok(())
+    }
+
+    pub(crate) fn change_saved_elsewhere(&self, id: Uuid) -> Result<Option<String>, String> {
+        let Some(config) = self.get_config(id) else { return Ok(None) };
+        let saved = self.persistence.load_instances()?;
+        if !saved.iter().any(|c| c.id == id) {
+            return Ok(Some(format!("\"{}\" has been removed from LocalBar, so nothing was done", config.name)));
+        }
+        let unchanged = endpoints_on(config, saved.iter()) == endpoints_on(config, self.all_configs());
+        Ok((!unchanged).then(|| {
+            format!(
+                "\"{}\" or another instance on its port was just changed in LocalBar, so nothing was done. Try again.",
+                config.name
+            )
+        }))
+    }
+
+    pub(crate) fn remove_and_save(&mut self, id: Uuid) -> Result<(), String> {
+        let remaining: Vec<_> = self.all_configs().filter(|c| c.id != id).cloned().collect();
+        self.persistence.save_instances(&remaining)?;
+        self.remove_instance(id)
     }
 
     pub fn set_phase(&mut self, id: Uuid, phase: InstancePhase) -> Result<(), String> {
         match self.instances.iter_mut().find(|r| r.config.id == id) {
-            Some(r) => { r.phase = phase; Ok(()) }
+            Some(r) => { r.phase = phase; r.observed = false; Ok(()) }
             None => Err(format!("set_phase: no instance with id {id}")),
         }
+    }
+
+    pub(crate) fn set_observed_phase(&mut self, id: Uuid, phase: InstancePhase) {
+        if let Some(r) = self.instances.iter_mut().find(|r| r.config.id == id) {
+            r.phase = phase;
+            r.observed = true;
+        }
+    }
+
+    pub(crate) fn phase_was_observed(&self, id: Uuid) -> bool {
+        self.instances.iter().any(|r| r.config.id == id && r.observed)
     }
 
     pub fn get_phase(&self, id: Uuid) -> Option<&InstancePhase> {
@@ -75,6 +124,17 @@ impl InstanceRegistry {
             Some(r) => { f(&mut r.config); Ok(()) }
             None => Err(format!("update_config: no instance with id {id}")),
         }
+    }
+
+    pub(crate) fn move_and_save(&mut self, id: Uuid, host: &str, port: u16) -> Result<(), String> {
+        let before = self.get_config(id).cloned();
+        self.update_config(id, |config| {
+            config.host = host.to_string();
+            config.port = port;
+        })?;
+        self.save().inspect_err(|_| {
+            before.into_iter().for_each(|old| drop(self.update_config(id, |config| *config = old)));
+        })
     }
 
     pub fn all_configs(&self) -> impl Iterator<Item = &ServerInstanceConfig> {
@@ -110,7 +170,7 @@ impl InstanceRegistry {
         let configs = self.persistence.load_instances()?;
         self.instances = configs
             .into_iter()
-            .map(|config| InstanceRecord { phase: InstancePhase::Stopped, config })
+            .map(|config| InstanceRecord { phase: InstancePhase::Stopped, config, observed: false })
             .collect();
         Ok(())
     }
@@ -212,6 +272,23 @@ impl InstanceRegistry {
 
     pub fn clear_adopted_pid(&mut self, id: Uuid) {
         self.adopted_pids.remove(&id);
+    }
+
+    pub fn record_launch(&mut self, id: Uuid, pid: u32) {
+        self.launches.insert(id, Launch { pid, still_loading: true });
+    }
+
+    pub fn launched_pid(&self, id: Uuid) -> Option<u32> {
+        self.launches.get(&id).map(|launch| launch.pid)
+    }
+
+    pub fn finish_loading(&mut self, id: Uuid, pid: u32) -> bool {
+        let launch = self.launches.get_mut(&id).filter(|launch| launch.pid == pid);
+        launch.is_some_and(|launch| std::mem::take(&mut launch.still_loading))
+    }
+
+    pub fn forget_launch(&mut self, id: Uuid) {
+        self.launches.remove(&id);
     }
 }
 
@@ -381,6 +458,16 @@ mod tests {
         reg.set_adopted_pid(id, 4242);
         reg.remove_instance(id).unwrap();
         assert_eq!(reg.get_adopted_pid(id), None);
+    }
+
+    #[test]
+    fn a_removed_instance_is_no_longer_recorded_as_launched() {
+        let mut reg = make_registry();
+        let id = reg.add_instance(ollama_config("a"));
+        reg.record_launch(id, 4242);
+        assert_eq!(reg.launched_pid(id), Some(4242));
+        reg.remove_instance(id).unwrap();
+        assert_eq!(reg.launched_pid(id), None);
     }
 
     #[test]
