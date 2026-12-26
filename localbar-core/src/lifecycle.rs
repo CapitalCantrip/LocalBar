@@ -702,7 +702,7 @@ impl fmt::Display for StopQuestion {
             [_] => "is an External instance that uses",
             _ => "are External instances that use",
         };
-        write!(f, "{names} {also} the same server as \"{name}\", on port {port}. LocalBar didn't launch it for \"{name}\", so you may be running it yourself.")
+        write!(f, "{names} {also} the same server as \"{name}\", on port {port}. LocalBar has no record of launching it for \"{name}\", so you may be running it yourself.")
     }
 }
 

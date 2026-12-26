@@ -353,7 +353,7 @@ fn the_question_names_the_external_instances_that_use_the_server() {
     let one = b.asked(work);
     assert_eq!(
         one.to_string(),
-        "\"Personal\" is an External instance that uses the same server as \"Work\", on port 8080. LocalBar didn't launch it for \"Work\", so you may be running it yourself."
+        "\"Personal\" is an External instance that uses the same server as \"Work\", on port 8080. LocalBar has no record of launching it for \"Work\", so you may be running it yourself."
     );
     let externals = [&one.externals[..], &one.externals[..]].concat();
     let several = StopQuestion { externals, ..one };
