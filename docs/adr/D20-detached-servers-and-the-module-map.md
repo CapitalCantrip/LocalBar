@@ -163,7 +163,7 @@ Decided by the builder on 2026-12-26, in the final review of #138.
 - When Stop would signal a server it found by its port, and an External instance has the same port on the same machine, it signals nothing and returns a question naming those External instances. They count whether or not they show the server at that moment, since a busy server can miss a health check. A server with the instance's own live launch note is stopped without asking.
 - A confirmed stop runs the one stop path again, with every check. The confirmation covers only the server (PID and start time) and the External instances the question showed. If another server has the port, or there is an External instance the user wasn't shown, Stop asks again. If no question would be needed any more but the server is a different one, including one launched for this instance since, it stops nothing and says so.
 - Removing an instance never asks and never signals such a server. The result is `ServerLeftToOthers`, naming the External instances.
-- `localbar stop` asks in a terminal, and only `y` or `yes` stops the server. Elsewhere it stops nothing, fails and points to `--yes`, which answers the question in advance. The port lock is not held while it waits for the answer.
+- `localbar stop` asks when its input and its error output, where the question appears, are both a terminal, and only `y` or `yes` stops the server. Otherwise it stops nothing, fails and points to `--yes`, which answers the question in advance. The port lock is not held while it waits for the answer.
 
 ### Quit, to be built in T6
 

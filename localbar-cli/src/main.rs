@@ -155,13 +155,17 @@ fn confirm(question: &StopQuestion, yes: bool) -> Result<(), String> {
     if yes {
         return Ok(());
     }
-    if !std::io::stdin().is_terminal() {
+    if !user_can_see_and_answer() {
         return Err(format!("{question} Nothing was stopped. Add --yes to stop it anyway."));
     }
     if answered_yes(question) {
         return Ok(());
     }
     Err(format!("Nothing was stopped. The server on port {} is still running.", question.port))
+}
+
+fn user_can_see_and_answer() -> bool {
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
 fn answered_yes(question: &StopQuestion) -> bool {
