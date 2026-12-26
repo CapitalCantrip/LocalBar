@@ -794,7 +794,7 @@ impl InstanceManager {
     }
 
     fn target_on_port(&self, subject: &Subject) -> Result<StopTarget, String> {
-        let ServerInstanceConfig { id, server_type, port, .. } = subject.config;
+        let ServerInstanceConfig { id, ref name, server_type, ref host, port, .. } = subject.config;
         let Listening { owner, may_be_its_own } =
             self.attribute(subject, port, self.listeners(server_type, port))?;
         if matches!(owner, ListenerOwner::AnotherInstance(_)) {
@@ -806,8 +806,11 @@ impl InstanceManager {
             return Ok(StopTarget::OnSharedPort(shared));
         }
         Ok(match (recognised.as_slice(), may_be_its_own) {
+            ([_], _) if !is_this_machine(host) => {
+                StopTarget::Unidentified(lifecycle::unknown_host_message(name, host, port))
+            }
             ([pid], _) => StopTarget::FoundListener(*pid),
-            ([], Err(reason)) if serving || self.host.port_is_open(&subject.config.host, port) => {
+            ([], Err(reason)) if serving || self.host.port_is_open(host, port) => {
                 StopTarget::Unidentified(lifecycle::unidentified_server_message(port, &reason))
             }
             ([], _) if serving => StopTarget::OutOfReach,
@@ -963,7 +966,7 @@ fn same_machine(one: &str, other: &str) -> bool {
 }
 
 fn is_this_machine(host: &str) -> bool {
-    host == "localhost" || host.parse().is_ok_and(is_local_ip)
+    host.eq_ignore_ascii_case("localhost") || host.parse().is_ok_and(is_local_ip)
 }
 
 fn shared_port(registry: &InstanceRegistry, id: Uuid) -> Option<SharedPort> {

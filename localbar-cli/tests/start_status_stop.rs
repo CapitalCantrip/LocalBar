@@ -8,6 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use localbar_core::driver::ServerDriver;
@@ -68,14 +69,21 @@ fn stop_all(pids: impl Iterator<Item = u32>) -> bool {
     found.is_empty()
 }
 
-fn processes_naming(folder: &Path) -> Vec<u32> {
-    let listing = Command::new("ps").args(["-A", "-ww", "-o", "pid=,args="]).output().unwrap();
+fn own_processes_naming(folder: &Path) -> Vec<String> {
+    // SAFETY: getuid(2) takes no arguments and cannot fail.
+    let own_user = unsafe { libc::getuid() }.to_string();
+    let listing = Command::new("ps").args(["-U", &own_user, "-ww", "-o", "pid=,args="]).output().unwrap();
     let named = folder.file_name().unwrap().to_str().unwrap();
-    String::from_utf8_lossy(&listing.stdout)
-        .lines()
-        .filter(|line| line.contains(named))
-        .filter_map(|line| line.split_whitespace().next()?.parse().ok())
-        .collect()
+    text(&listing.stdout).lines().filter(|line| line.contains(named)).map(str::to_string).collect()
+}
+
+fn processes_naming(folder: &Path) -> Vec<u32> {
+    own_processes_naming(folder).iter().filter_map(|line| line.split_whitespace().next()?.parse().ok()).collect()
+}
+
+fn assert_no_process_names(folder: &Path) {
+    let left = own_processes_naming(folder);
+    assert!(left.is_empty(), "still running:\n{}", left.join("\n"));
 }
 
 fn localbar_that_heeds_interruptions() -> Command {
@@ -100,6 +108,43 @@ fn open_terminal() -> (File, OwnedFd) {
     assert_eq!(opened, 0);
     // SAFETY: openpty succeeded, so both descriptors are open and nothing else owns them.
     unsafe { (File::from_raw_fd(keyboard), OwnedFd::from_raw_fd(terminal)) }
+}
+
+struct Screen {
+    keyboard: File,
+    shown: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Screen {
+    fn of(keyboard: File) -> Self {
+        let mut output = keyboard.try_clone().unwrap();
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let seen = shown.clone();
+        std::thread::spawn(move || {
+            let mut piece = [0; 1024];
+            while let Ok(length @ 1..) = output.read(&mut piece) {
+                seen.lock().unwrap().extend_from_slice(&piece[..length]);
+            }
+        });
+        Self { keyboard, shown }
+    }
+
+    fn type_in(&mut self, typed: &str) {
+        self.keyboard.write_all(typed.as_bytes()).unwrap();
+    }
+
+    fn text(&self) -> String {
+        text(&self.shown.lock().unwrap())
+    }
+
+    fn wait_for(&self, expected: &str) {
+        self.wait_for_times(1, expected);
+    }
+
+    fn wait_for_times(&self, times: usize, expected: &str) {
+        let shown = eventually(|| self.text().matches(expected).count() >= times);
+        assert!(shown, "never showed {expected:?} {times} times: {}", self.text());
+    }
 }
 
 fn finished(mut command: Child, args: &[&str]) -> Output {
@@ -244,7 +289,11 @@ impl Bench {
         self.begin_through(shell, args)
     }
 
-    fn begin_through(&self, mut command: Command, args: &[&str]) -> Child {
+    fn begin_through(&self, command: Command, args: &[&str]) -> Child {
+        self.begin_reporting_to(Stdio::piped(), command, args)
+    }
+
+    fn begin_reporting_to(&self, errors: Stdio, mut command: Command, args: &[&str]) -> Child {
         command
             .env("FAKE_SERVER_LOADING_MS", self.loading_ms)
             .env("FAKE_SERVER_LAUNCHES", self.launch_record())
@@ -254,22 +303,37 @@ impl Bench {
             .arg(self.folder.path())
             .args(args)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(errors)
             .spawn()
             .unwrap()
     }
 
-    fn begin_in_a_terminal(&self, args: &[&str]) -> (Child, File) {
+    fn begin_in_a_terminal(&self, args: &[&str]) -> (Child, Screen) {
+        let (keyboard, terminal) = open_terminal();
+        let errors = terminal.try_clone().unwrap().into();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_localbar"));
+        command.stdin(terminal);
+        (self.begin_reporting_to(errors, command, args), Screen::of(keyboard))
+    }
+
+    fn begin_in_a_terminal_with_errors_redirected(&self, args: &[&str]) -> (Child, File) {
         let (keyboard, terminal) = open_terminal();
         let mut command = Command::new(env!("CARGO_BIN_EXE_localbar"));
         command.stdin(terminal);
         (self.begin_through(command, args), keyboard)
     }
 
-    fn answering(&self, typed: &str, args: &[&str]) -> Output {
-        let (command, mut keyboard) = self.begin_in_a_terminal(args);
-        keyboard.write_all(typed.as_bytes()).unwrap();
-        finished(command, args)
+    fn begin_in_a_terminal_with_input_redirected(&self, args: &[&str]) -> (Child, Screen) {
+        let (keyboard, terminal) = open_terminal();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_localbar"));
+        command.stdin(Stdio::null());
+        (self.begin_reporting_to(terminal.into(), command, args), Screen::of(keyboard))
+    }
+
+    fn answering(&self, typed: &str, args: &[&str]) -> (Output, Screen) {
+        let (command, mut screen) = self.begin_in_a_terminal(args);
+        screen.type_in(typed);
+        (finished(command, args), screen)
     }
 
     fn share_a_server_run_by_hand(&self) -> Child {
@@ -337,15 +401,6 @@ fn eventually_within(wait: Duration, mut condition: impl FnMut() -> bool) -> boo
     true
 }
 
-fn read_until(output: &mut impl Read, expected: &str) {
-    let mut said = Vec::new();
-    while !text(&said).contains(expected) {
-        let mut byte = [0];
-        assert_eq!(output.read(&mut byte).unwrap(), 1, "ended without {expected:?}: {}", text(&said));
-        said.push(byte[0]);
-    }
-}
-
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
@@ -400,7 +455,7 @@ fn a_running_server_is_still_found_and_stopped_after_its_instance_moved_to_anoth
     assert!(!status.contains(&bench.config.port.to_string()), "{status}");
     assert!(bench.succeeds(&["start", "Fake"]).contains("already running"));
     assert!(bench.succeeds(&["stop", "Fake"]).contains("Stopped"));
-    assert!(processes_naming(bench.folder.path()).is_empty());
+    assert_no_process_names(bench.folder.path());
     assert!(bench.succeeds(&["status"]).contains(&format!("{}  Stopped", bench.config.port)));
 }
 
@@ -453,20 +508,40 @@ fn stopping_a_server_an_external_instance_also_uses_asks_and_only_yes_stops_it()
     let bench = Bench::new();
     let mut server = bench.share_a_server_run_by_hand();
     for typed in ["n\n", "\n", "yep\n", END_OF_INPUT, "y\u{4}\u{4}"] {
-        let output = bench.answering(typed, &["stop", "Fake"]);
-        let asked = text(&output.stderr);
-        assert_eq!(output.status.code(), Some(1), "{typed:?}: {asked}");
-        assert!(asked.contains("\"Mine\" is an External instance") && asked.contains(QUESTION), "{asked}");
-        assert!(asked.contains(LEFT_RUNNING), "{asked}");
+        let (output, screen) = bench.answering(typed, &["stop", "Fake"]);
+        for expected in ["\"Mine\" is an External instance", QUESTION, LEFT_RUNNING] {
+            screen.wait_for(expected);
+        }
+        assert_eq!(output.status.code(), Some(1), "{typed:?}: {}", screen.text());
         assert!(output.stdout.is_empty() && server.try_wait().unwrap().is_none());
     }
     for typed in ["y\n", "YES\n"] {
-        let output = bench.answering(typed, &["stop", "Fake"]);
-        assert!(output.status.success(), "{typed:?}: {}", text(&output.stderr));
+        let (output, screen) = bench.answering(typed, &["stop", "Fake"]);
+        assert!(output.status.success(), "{typed:?}: {}", screen.text());
         assert_eq!(text(&output.stdout), "Stopped \"Fake\".\n");
         assert!(eventually(|| server.try_wait().unwrap().is_some()));
         server = bench.run_server_by_hand(RECOGNISED);
     }
+}
+
+#[test]
+fn a_question_the_user_could_not_see_or_answer_is_not_asked_and_nothing_is_stopped() {
+    let bench = Bench::new();
+    let mut server = bench.share_a_server_run_by_hand();
+    let refused = "Nothing was stopped. Add --yes to stop it anyway.";
+
+    let (unseen, _keyboard) = bench.begin_in_a_terminal_with_errors_redirected(&["stop", "Fake"]);
+    let output = finished(unseen, &["stop", "Fake"]);
+    let said = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{said}");
+    assert!(said.contains("\"Mine\"") && said.contains(refused) && !said.contains(QUESTION), "{said}");
+    assert!(server.try_wait().unwrap().is_none());
+
+    let (unanswerable, screen) = bench.begin_in_a_terminal_with_input_redirected(&["stop", "Fake"]);
+    assert_eq!(finished(unanswerable, &["stop", "Fake"]).status.code(), Some(1));
+    screen.wait_for(refused);
+    assert!(!screen.text().contains(QUESTION), "{}", screen.text());
+    assert!(server.try_wait().unwrap().is_none());
 }
 
 #[test]
@@ -505,12 +580,11 @@ fn a_started_server_beside_an_external_instance_is_stopped_without_a_question() 
 fn a_stop_waiting_for_an_answer_does_not_hold_up_another_command_on_the_port() {
     let bench = Bench::new();
     let mut server = bench.share_a_server_run_by_hand();
-    let (mut waiting, mut keyboard) = bench.begin_in_a_terminal(&["stop", "Fake"]);
-    let mut asked = waiting.stderr.take().unwrap();
-    read_until(&mut asked, QUESTION);
+    let (waiting, mut screen) = bench.begin_in_a_terminal(&["stop", "Fake"]);
+    screen.wait_for(QUESTION);
     assert_eq!(bench.succeeds(&["stop", "Fake", "--yes"]), "Stopped \"Fake\".\n");
     assert!(eventually(|| server.try_wait().unwrap().is_some()));
-    keyboard.write_all(b"y\n").unwrap();
+    screen.type_in("y\n");
     let output = finished(waiting, &["stop", "Fake"]);
     assert!(output.status.success() && text(&output.stdout).starts_with("Nothing to stop"), "{output:?}");
 }
@@ -519,16 +593,15 @@ fn a_stop_waiting_for_an_answer_does_not_hold_up_another_command_on_the_port() {
 fn an_answer_given_after_another_server_took_the_port_is_asked_for_again() {
     let bench = Bench::new();
     let mut shown = bench.share_a_server_run_by_hand();
-    let (mut waiting, mut keyboard) = bench.begin_in_a_terminal(&["stop", "Fake"]);
-    let mut asked = waiting.stderr.take().unwrap();
-    read_until(&mut asked, QUESTION);
+    let (waiting, mut screen) = bench.begin_in_a_terminal(&["stop", "Fake"]);
+    screen.wait_for(QUESTION);
     shown.kill().unwrap();
     shown.wait().unwrap();
     let mut new = bench.run_server_by_hand(RECOGNISED);
-    keyboard.write_all(b"y\n").unwrap();
-    read_until(&mut asked, QUESTION);
+    screen.type_in("y\n");
+    screen.wait_for_times(2, QUESTION);
     assert!(new.try_wait().unwrap().is_none());
-    keyboard.write_all(b"n\n").unwrap();
+    screen.type_in("n\n");
     assert_eq!(finished(waiting, &["stop", "Fake"]).status.code(), Some(1));
     assert!(new.try_wait().unwrap().is_none());
 }
@@ -572,7 +645,7 @@ fn a_started_server_is_running_and_can_be_stopped_when_the_listener_lookup_fails
     bench.status_until("Running");
     assert!(bench.succeeds(&["start", "Fake"]).contains("already running"));
     assert_eq!(bench.succeeds(&["stop", "Fake"]), "Stopped \"Fake\".\n");
-    assert!(processes_naming(bench.folder.path()).is_empty());
+    assert_no_process_names(bench.folder.path());
 }
 
 #[test]
@@ -703,9 +776,10 @@ fn the_bench_leaves_no_process_behind_even_if_the_server_never_finished_loading(
     let bench = Bench::loading_for(STILL_LOADING_MS);
     let folder = bench.folder.path().to_path_buf();
     bench.succeeds(&["start", "Fake"]);
-    assert_eq!(processes_naming(&folder).len(), 1);
+    let running = own_processes_naming(&folder);
+    assert_eq!(running.len(), 1, "expected only the server:\n{}", running.join("\n"));
     drop(bench);
-    assert!(processes_naming(&folder).is_empty());
+    assert_no_process_names(&folder);
 }
 
 #[test]

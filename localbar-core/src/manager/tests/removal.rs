@@ -533,6 +533,17 @@ fn a_removal_is_not_held_up_by_an_external_instance_on_another_machine() {
 }
 
 #[test]
+fn removing_an_instance_whose_host_is_not_known_to_be_this_computer_leaves_a_server_here_running() {
+    let mut work = instance("Work", ServerType::MlxLm, PORT);
+    work.host = ANOTHER_MACHINE.into();
+    let b = bench(&[work.clone(), instance("Personal", ServerType::External, PORT)]);
+    let server = b.server_started_by_hand(PORT);
+    let left = b.removed_with_server_left(work.id);
+    assert!(left.reason.contains(ANOTHER_MACHINE) && left.reason.contains("stopped nothing"), "{}", left.reason);
+    assert!(b.signalled_nothing() && b.host.alive(server));
+}
+
+#[test]
 fn a_removal_that_left_the_shared_server_alone_but_cannot_be_saved_keeps_the_instance_running() {
     let folder = tempfile::tempdir().unwrap();
     let configs = [instance("Work", ServerType::MlxLm, PORT), instance("Personal", ServerType::External, PORT)];
